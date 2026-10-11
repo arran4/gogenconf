@@ -273,6 +273,32 @@ func FormatExpr(e Expr) string {
 			return ""
 		}
 		return FormatExpr(*e)
+	case List:
+		items := make([]string, len(e.Items))
+		for i, a := range e.Items {
+			items[i] = FormatExpr(a)
+		}
+		return "[" + strings.Join(items, ", ") + "]"
+	case *List:
+		if e == nil {
+			return "[]"
+		}
+		return FormatExpr(*e)
+	case Map:
+		entries := make([]string, len(e.Entries))
+		for i, en := range e.Entries {
+			keyStr := en.Key
+			if !identifier(keyStr) {
+				keyStr = strconv.Quote(keyStr)
+			}
+			entries[i] = keyStr + ": " + FormatExpr(en.Value)
+		}
+		return "{" + strings.Join(entries, ", ") + "}"
+	case *Map:
+		if e == nil {
+			return "{}"
+		}
+		return FormatExpr(*e)
 	default:
 		return ""
 	}
@@ -319,10 +345,10 @@ func bareLiteral(v string) bool {
 		return false
 	}
 	for i, r := range v {
-		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '`' {
+		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '`' || r == '[' || r == ']' || r == '{' || r == '}' {
 			return false
 		}
-		if i == 0 && (r == '#' || r == '{' || r == '}' || r == '[') {
+		if i == 0 && r == '#' {
 			return false
 		}
 	}
