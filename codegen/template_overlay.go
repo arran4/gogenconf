@@ -22,6 +22,18 @@ type TemplateInfo struct {
 }
 
 var knownTemplateMetadata = map[string]TemplateInfo{
+	"compose.go.gotmpl": {
+		Name:        "compose.go.gotmpl",
+		TargetFile:  "compose_generated.go",
+		Capability:  CapabilityCompose,
+		Description: "Ordered multi-source AST composition and same-layer overwrite diagnostics",
+	},
+	"constraints.go.gotmpl": {
+		Name:        "constraints.go.gotmpl",
+		TargetFile:  "constraints_generated.go",
+		Capability:  CapabilityConstraints,
+		Description: "Trusted policy constraints, system-only protection, and sensitive redaction",
+	},
 	"document.go.gotmpl": {
 		Name:        "document.go.gotmpl",
 		TargetFile:  "document_generated.go",
@@ -49,13 +61,13 @@ var knownTemplateMetadata = map[string]TemplateInfo{
 	"provider.go.gotmpl": {
 		Name:        "provider.go.gotmpl",
 		TargetFile:  "provider_generated.go",
-		Capability:  Capability("provider"),
+		Capability:  CapabilityProvider,
 		Description: "Application-owned resolvers, lookup environments, and provider registries",
 	},
 	"resolve.go.gotmpl": {
 		Name:        "resolve.go.gotmpl",
 		TargetFile:  "resolve_generated.go",
-		Capability:  Capability("resolve"),
+		Capability:  CapabilityResolver,
 		Description: "Static expression evaluation and value resolution runtime",
 	},
 }
