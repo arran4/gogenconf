@@ -87,6 +87,50 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 			}
 		}
 		keyCol := lineCol
+		if unclosed, openCol := findUnclosedBacktick(rawLine); unclosed {
+			beforeOpen := strings.TrimSpace(rawLine[:openCol])
+			bKey, bTail, hasSep := cutFirstSpaceOrTab(beforeOpen)
+			if bKey == "" || !identifier(bKey) || bKey == "config" || bKey == "config_version" || bKey == "section" || bKey == "end" {
+				return fail(openCol+1, "unexpected multiline backtick literal")
+			}
+			if !d.HasVersion || d.Version == 0 {
+				if section != nil {
+					if _, _, ok := section.Entry(bKey); ok {
+						return fail(lineCol, "duplicate field")
+					}
+				} else if _, _, ok := d.Entry(bKey); ok {
+					return fail(lineCol, "duplicate field")
+				}
+			}
+			if hasSep && strings.TrimSpace(bTail) != "" {
+				return fail(openCol+1, "multiline backtick literal must be the entire field value")
+			}
+			litSpan := Span{
+				Source: sourceName,
+				Line:   lineNo,
+				Column: openCol + 1,
+				Offset: lineOffset + openCol,
+			}
+			entrySpan := Span{
+				Source: sourceName,
+				Line:   lineNo,
+				Column: lineCol,
+				Offset: lineOffset + lineCol - 1,
+			}
+			afterOpen := strings.ReplaceAll(rawLine[openCol+1:], "\r", "")
+			lit, nextOffset, err := parseMultilineBacktick(scan, sourceName, afterOpen, litSpan, &lineNo, lineOffset+len(rawLine)+1)
+			if err != nil {
+				return nil, err
+			}
+			*items = append(*items, Entry{
+				Key:    bKey,
+				Value:  lit,
+				Span:   entrySpan,
+				Origin: OriginAuthored,
+			})
+			lineOffset = nextOffset
+			continue
+		}
 		switch key {
 		case "config":
 			if section != nil || d.HasVersion {
@@ -141,7 +185,7 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 			if section != nil || tail == "" {
 				return fail(keyCol, "expected a named, non-nested section")
 			}
-			if d.Section(tail) != nil {
+			if (!d.HasVersion || d.Version == 0) && d.Section(tail) != nil {
 				return fail(keyCol, "duplicate section")
 			}
 			section = &Section{
@@ -164,13 +208,15 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 			if !identifier(key) {
 				return fail(keyCol, "invalid field name")
 			}
-			if section != nil {
-				if _, _, ok := section.Entry(key); ok {
-					return fail(keyCol, "duplicate field")
-				}
-			} else {
-				if _, _, ok := d.Entry(key); ok {
-					return fail(keyCol, "duplicate field")
+			if !d.HasVersion || d.Version == 0 {
+				if section != nil {
+					if _, _, ok := section.Entry(key); ok {
+						return fail(keyCol, "duplicate field")
+					}
+				} else {
+					if _, _, ok := d.Entry(key); ok {
+						return fail(keyCol, "duplicate field")
+					}
 				}
 			}
 			tailCol := keyCol + len(key)
@@ -220,6 +266,166 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 		}
 	}
 	return d, nil
+}
+
+func cutFirstSpaceOrTab(s string) (string, string, bool) {
+	for i, c := range s {
+		if c == ' ' || c == '\t' {
+			return s[:i], strings.TrimSpace(s[i:]), true
+		}
+	}
+	return s, "", false
+}
+
+func findUnclosedBacktick(line string) (bool, int) {
+	inDouble := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if inDouble {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if c == '"' {
+			inDouble = true
+			continue
+		}
+		if c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return false, 0
+		}
+		if c == '`' {
+			end := strings.IndexByte(line[i+1:], '`')
+			if end < 0 {
+				return true, i
+			}
+			i += 1 + end
+		}
+	}
+	return false, 0
+}
+
+func isOnlySpaceOrTab(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMultilineBacktick(scan *bufio.Scanner, sourceName, afterOpen string, openSpan Span, lineNo *int, nextOffset int) (Literal, int, error) {
+	type rawBodyLine struct {
+		text   string
+		lineNo int
+		offset int
+	}
+	hasInlineOpeningContent := strings.TrimSpace(afterOpen) != ""
+	var body []rawBodyLine
+	for scan.Scan() {
+		*lineNo++
+		raw := scan.Text()
+		clean := strings.ReplaceAll(raw, "\r", "")
+		closeIdx := strings.IndexByte(clean, '`')
+		if closeIdx < 0 {
+			body = append(body, rawBodyLine{
+				text:   clean,
+				lineNo: *lineNo,
+				offset: nextOffset,
+			})
+			nextOffset += len(raw) + 1
+			continue
+		}
+		afterClose := strings.TrimSpace(clean[closeIdx+1:])
+		if afterClose != "" && !strings.HasPrefix(afterClose, "#") {
+			return Literal{}, 0, &ConfigError{
+				Stage: StageParse,
+				Source: Span{
+					Source: sourceName,
+					Line:   *lineNo,
+					Column: closeIdx + 2,
+					Offset: nextOffset + closeIdx + 1,
+				},
+				Err: errors.New("unexpected token after closing backtick"),
+			}
+		}
+		nextOffset += len(raw) + 1
+		beforeClose := clean[:closeIdx]
+		if isOnlySpaceOrTab(beforeClose) {
+			prefix := beforeClose
+			var out strings.Builder
+			if hasInlineOpeningContent {
+				if !strings.HasPrefix(afterOpen, prefix) {
+					return Literal{}, 0, &ConfigError{
+						Stage:  StageParse,
+						Source: openSpan,
+						Err:    fmt.Errorf("multiline backtick line has insufficient indentation (expected %d-byte prefix matching closing delimiter)", len(prefix)),
+					}
+				}
+				out.WriteString(afterOpen[len(prefix):])
+				out.WriteByte('\n')
+			}
+			for _, bl := range body {
+				if isOnlySpaceOrTab(bl.text) {
+					if prefix != "" && strings.HasPrefix(bl.text, prefix) {
+						out.WriteString(bl.text[len(prefix):])
+					}
+					out.WriteByte('\n')
+					continue
+				}
+				if !strings.HasPrefix(bl.text, prefix) {
+					return Literal{}, 0, &ConfigError{
+						Stage: StageParse,
+						Source: Span{
+							Source: sourceName,
+							Line:   bl.lineNo,
+							Column: 1,
+							Offset: bl.offset,
+						},
+						Err: fmt.Errorf("multiline backtick line has insufficient indentation (expected %d-byte prefix matching closing delimiter)", len(prefix)),
+					}
+				}
+				out.WriteString(bl.text[len(prefix):])
+				out.WriteByte('\n')
+			}
+			return Literal{
+				Value:  out.String(),
+				Quote:  QuoteBacktickMultiline,
+				Indent: prefix,
+				Span:   openSpan,
+				Origin: OriginAuthored,
+			}, nextOffset, nil
+		}
+		// Closing delimiter shares a line with content: no trimming occurs.
+		var out strings.Builder
+		if hasInlineOpeningContent {
+			out.WriteString(afterOpen)
+			out.WriteByte('\n')
+		}
+		for _, bl := range body {
+			out.WriteString(bl.text)
+			out.WriteByte('\n')
+		}
+		out.WriteString(beforeClose)
+		return Literal{
+			Value:  out.String(),
+			Quote:  QuoteBacktick,
+			Span:   openSpan,
+			Origin: OriginAuthored,
+		}, nextOffset, nil
+	}
+	if err := scan.Err(); err != nil {
+		return Literal{}, 0, err
+	}
+	return Literal{}, 0, &ConfigError{
+		Stage:  StageParse,
+		Source: openSpan,
+		Err:    errors.New("unterminated backtick string"),
+	}
 }
 
 func identifier(s string) bool {
@@ -336,6 +542,9 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 	if p.input[p.pos] == '"' {
 		return p.quoted()
 	}
+	if p.input[p.pos] == '`' {
+		return p.rawQuoted()
+	}
 	start := p.pos
 	for p.pos < len(p.input) && isIdent(p.input[p.pos]) {
 		p.pos++
@@ -392,13 +601,28 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 		if argument && (c == ',' || c == ')') {
 			break
 		}
-		if c == '(' || c == ')' || c == '"' {
+		if c == '(' || c == ')' || c == '"' || c == '`' {
 			return nil, fmt.Errorf("quote literal punctuation at byte %d", p.pos)
 		}
 		p.pos++
 	}
 	v := strings.TrimSpace(p.input[valueStart:p.pos])
 	return Literal{Value: v, Span: p.spanAt(valueStart), Origin: OriginAuthored}, nil
+}
+
+func (p *exprParser) rawQuoted() (Expr, error) {
+	start := p.pos
+	p.pos++
+	for p.pos < len(p.input) {
+		if p.input[p.pos] == '`' {
+			raw := p.input[start+1 : p.pos]
+			p.pos++
+			v := strings.ReplaceAll(raw, "\r", "")
+			return Literal{Value: v, Quote: QuoteBacktick, Span: p.spanAt(start), Origin: OriginAuthored}, nil
+		}
+		p.pos++
+	}
+	return nil, fmt.Errorf("unterminated raw string literal")
 }
 
 func (p *exprParser) quoted() (Expr, error) {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/arran4/gogenconf"
+	"github.com/arran4/gogenconf/internal/nativeconfig"
 )
 
 func TestConfigIdentityAndVersionHeader(t *testing.T) {
@@ -192,17 +193,34 @@ end
 	}
 }
 
-func TestDuplicateRootFieldsRejected(t *testing.T) {
-	input := `config for testapp version 1
-timeout 30s
+func TestDuplicateRootFieldsLegacyRejectedAndV1SequentialPreserved(t *testing.T) {
+	legacy := `timeout 30s
 timeout 60s
 `
-	_, err := gogenconf.Parse(strings.NewReader(input))
+	_, err := gogenconf.Parse(strings.NewReader(legacy))
 	if err == nil {
-		t.Fatalf("expected error for duplicate root field, got nil")
+		t.Fatalf("expected error for duplicate root field in v0, got nil")
 	}
 	if !strings.Contains(err.Error(), "duplicate field") {
 		t.Errorf("expected 'duplicate field' error, got: %v", err)
+	}
+
+	v1 := `config for testapp version 1
+timeout 30s
+timeout 60s
+`
+	doc, err := gogenconf.Parse(strings.NewReader(v1))
+	if err != nil {
+		t.Fatalf("v1 sequential root assignments failed: %v", err)
+	}
+	var count int
+	for _, item := range doc.Items {
+		if e, ok := item.(gogenconf.Entry); ok && e.Key == "timeout" {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("expected 2 preserved sequential root entries, got %d", count)
 	}
 }
 
@@ -257,6 +275,160 @@ func TestHeaderValidationErrors(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("expected error containing %q, got: %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+func TestQuotingAndMultilineBacktickSemantics(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		key  string
+		want string
+	}{
+		{
+			name: "double_quoted_and_raw_provider_text_stay_literal",
+			src:  "config for app version 1\ntoken \"from_env(API_TOKEN)\"\n",
+			key:  "token",
+			want: "from_env(API_TOKEN)",
+		},
+		{
+			name: "single_line_backtick_raw_string",
+			src:  "config for app version 1\npattern `^\\d+$`\n",
+			key:  "pattern",
+			want: `^\d+$`,
+		},
+		{
+			name: "single_line_backtick_provider_text_stays_literal",
+			src:  "config for app version 1\ntoken `from_env(API_TOKEN)`\n",
+			key:  "token",
+			want: "from_env(API_TOKEN)",
+		},
+		{
+			name: "multiline_4_space_closing_delimiter_trims_4_from_8",
+			src:  "config for app version 1\n        template `\n            Hello,\n\n            Your report is ready.\n\n            Regards,\n            Reporting Service\n        `\n",
+			key:  "template",
+			want: "    Hello,\n\n    Your report is ready.\n\n    Regards,\n    Reporting Service\n",
+		},
+		{
+			name: "multiline_0_space_closing_delimiter_trims_nothing",
+			src:  "config for app version 1\n        template `\n            Hello,\n\n            Your report is ready.\n`\n",
+			key:  "template",
+			want: "            Hello,\n\n            Your report is ready.\n",
+		},
+		{
+			name: "multiline_8_space_closing_delimiter_trims_all_8",
+			src:  "config for app version 1\n        template `\n            Hello,\n            Your report is ready.\n            `\n",
+			key:  "template",
+			want: "Hello,\nYour report is ready.\n",
+		},
+		{
+			name: "multiline_same_line_closing_delimiter_no_trimming",
+			src:  "config for app version 1\n        template `\n            Hello,\n            Your report is ready.`\n",
+			key:  "template",
+			want: "            Hello,\n            Your report is ready.",
+		},
+		{
+			name: "multiline_whitespace_only_line_no_spurious_error",
+			src:  "config for app version 1\ntemplate `\n    line1\n  \n    line2\n    `\n",
+			key:  "template",
+			want: "line1\n\nline2\n",
+		},
+		{
+			name: "multiline_braces_and_comments_ignored_inside_literal",
+			src:  "config for app version 1\ntemplate `\n    # not a comment\n    { not a block }\n    `\n",
+			key:  "template",
+			want: "# not a comment\n{ not a block }\n",
+		},
+		{
+			name: "multiline_tabs_prefix_exact_match",
+			src:  "config for app version 1\ntemplate `\n\t\talpha\n\t\t\tbeta\n\t\t`\n",
+			key:  "template",
+			want: "alpha\n\tbeta\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc, err := gogenconf.ParseNamed(strings.NewReader(tc.src), tc.name+".ggc")
+			if err != nil {
+				t.Fatalf("ParseNamed failed: %v", err)
+			}
+			val := doc.Value("", tc.key)
+			lit, ok := val.(gogenconf.Literal)
+			if !ok {
+				t.Fatalf("expected Literal (not %T), got %#v", val, val)
+			}
+			if lit.Value != tc.want {
+				t.Fatalf("decoded value mismatch:\ngot:  %q\nwant: %q", lit.Value, tc.want)
+			}
+
+			// Verify deterministic formatter round-trip preserves decoded value.
+			formatted := gogenconf.Format(doc)
+			reparsed, err := gogenconf.ParseNamed(strings.NewReader(formatted), tc.name+".ggc")
+			if err != nil {
+				t.Fatalf("re-parse formatted failed: %v\nformatted:\n%s", err, formatted)
+			}
+			rlit, ok := reparsed.Value("", tc.key).(gogenconf.Literal)
+			if !ok || rlit.Value != tc.want {
+				t.Fatalf("round-trip decoded mismatch:\ngot:  %q\nwant: %q\nformatted:\n%s", rlit.Value, tc.want, formatted)
+			}
+
+			// Verify generated standalone runtime matches canonical parser.
+			rtDoc, err := nativeconfig.ParseNamed(strings.NewReader(tc.src), tc.name+".ggc")
+			if err != nil {
+				t.Fatalf("nativeconfig.ParseNamed failed: %v", err)
+			}
+			rtLit, ok := rtDoc.Value("", tc.key).(nativeconfig.Literal)
+			if !ok || rtLit.Value != tc.want {
+				t.Fatalf("runtime decoded mismatch:\ngot:  %q\nwant: %q", rtLit.Value, tc.want)
+			}
+		})
+	}
+}
+
+func TestMultilineBacktickErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		src      string
+		wantLine int
+	}{
+		{
+			name:     "underindented_line",
+			src:      "config for app version 1\n        template `\n            First line\n        Second line\n            `\n",
+			wantLine: 4,
+		},
+		{
+			name:     "tabs_vs_spaces_mismatch",
+			src:      "config for app version 1\ntemplate `\n    spaced line\n\t`\n",
+			wantLine: 3,
+		},
+		{
+			name:     "unterminated_backtick",
+			src:      "config for app version 1\ntemplate `\n    hello\n",
+			wantLine: 2,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := gogenconf.ParseNamed(strings.NewReader(tc.src), "bad.ggc")
+			if err == nil {
+				t.Fatalf("expected parse error, got nil")
+			}
+			var cfgErr *gogenconf.ConfigError
+			if !errors.As(err, &cfgErr) {
+				t.Fatalf("expected *ConfigError, got %T: %v", err, err)
+			}
+			if cfgErr.Stage != gogenconf.StageParse {
+				t.Errorf("expected StageParse, got %s", cfgErr.Stage)
+			}
+			if cfgErr.Source.Line != tc.wantLine {
+				t.Errorf("expected error at line %d, got line %d (%v)", tc.wantLine, cfgErr.Source.Line, err)
+			}
+			if _, rtErr := nativeconfig.ParseNamed(strings.NewReader(tc.src), "bad.ggc"); rtErr == nil {
+				t.Fatalf("runtime accepted invalid multiline backtick")
 			}
 		})
 	}

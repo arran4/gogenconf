@@ -94,12 +94,12 @@ func Format(d *Document) string {
 func FormatExpr(e Expr) string {
 	switch e := e.(type) {
 	case Literal:
-		if bareLiteral(e.Value) {
-			return e.Value
-		}
-		return strconv.Quote(e.Value)
+		return formatLiteral(e)
 	case *Literal:
-		return FormatExpr(*e)
+		if e == nil {
+			return ""
+		}
+		return formatLiteral(*e)
 	case Call:
 		args := make([]string, len(e.Args))
 		for i, a := range e.Args {
@@ -107,18 +107,60 @@ func FormatExpr(e Expr) string {
 		}
 		return e.Name + "(" + strings.Join(args, ", ") + ")"
 	case *Call:
+		if e == nil {
+			return ""
+		}
 		return FormatExpr(*e)
 	default:
 		return ""
 	}
 }
 
+func formatLiteral(e Literal) string {
+	switch e.Quote {
+	case QuoteBacktickMultiline:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') && (strings.HasSuffix(e.Value, "\n") || e.Value == "") {
+			var b strings.Builder
+			b.WriteString("`\n")
+			if e.Value != "" {
+				body := strings.TrimSuffix(e.Value, "\n")
+				for _, line := range strings.Split(body, "\n") {
+					if line != "" {
+						b.WriteString(e.Indent)
+						b.WriteString(line)
+					}
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteString(e.Indent)
+			b.WriteByte('`')
+			return b.String()
+		}
+	case QuoteBacktick:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') {
+			if strings.ContainsRune(e.Value, '\n') {
+				return "`\n" + e.Value + "`"
+			}
+			return "`" + e.Value + "`"
+		}
+	case QuoteDouble:
+		return strconv.Quote(e.Value)
+	}
+	if bareLiteral(e.Value) {
+		return e.Value
+	}
+	return strconv.Quote(e.Value)
+}
+
 func bareLiteral(v string) bool {
 	if v == "" {
 		return false
 	}
-	for _, r := range v {
-		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' {
+	for i, r := range v {
+		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '`' {
+			return false
+		}
+		if i == 0 && (r == '#' || r == '{' || r == '}' || r == '[') {
 			return false
 		}
 	}
