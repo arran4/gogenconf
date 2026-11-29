@@ -64,7 +64,7 @@ end
 section package app-misc/foo
     category app-misc
     slot 1
-    use_flags cgo, netgo, static
+    use_flags "cgo, netgo, static"
 end
 
 section package dev-lang/bar

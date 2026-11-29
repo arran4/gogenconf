@@ -320,7 +320,7 @@ When a field is marked `Sensitive: true` in the schema, validation or conversion
 
 ##### Isolated consumer verification gate (#10)
 
-The CI test suite runs an exhaustive consumer gate (`TestConsumerGate` in `integration/consumer_gate_test.go`) across reviewable txtar scenarios (`integration/testdata/consumer-gate/*.txtar`). For every scenario, the gate materializes a clean, independent consumer module with no `go.mod` dependencies on `github.com/arran4/gogenconf`, builds and runs the application, asserts exact expected outputs, and statically proves with `go list -deps ./...` that `gogenconf` does not appear anywhere in the runtime dependency graph.
+The CI test suite runs an exhaustive consumer gate (`TestConsumerGate` and `TestConsumerGateGoFirstNativeArchitecture` in `integration/consumer_gate_test.go`) across reviewable txtar scenarios (`integration/testdata/consumer-gate/*.txtar`) and Go-first domain models. For every scenario, the gate materializes a clean, independent consumer module with no `go.mod` dependencies on `github.com/arran4/gogenconf`, builds and runs the application, asserts exact expected outputs, and statically proves with `go list -deps ./...` that `gogenconf` does not appear anywhere in the runtime dependency graph (and that Go-first generated binders do not import `reflect`).
 
 The gate scenarios cover:
 1. `literal-default`: Literal and default-only scalar configuration binding (`string`, `int`, `bool`, `time.Duration`).
@@ -332,6 +332,8 @@ The gate scenarios cover:
 7. `provider-backed`: Lazy, deferred resolution via `Provider[T]`.
 8. `custom-hooks-and-types`: Custom types implementing `ConfigSanitizer`, `ConfigValidator`, and `ConfigDecoder`.
 9. `unsupported-schema`: Fail-early generation errors for unsupported types before any output is emitted.
+10. `address-shaped` / `go2gentoo-shaped` / `downloadsd-shaped`: Realistic multi-section, migration, custom parser, and provider-credential applications.
+11. `TestConsumerGateGoFirstNativeArchitecture`: Go-first `DiscoverGoModel` + `GenerateFromModel` + `FullRuntimeCapabilities()` with field-first syntax, maps, anonymous slices, `Database` interface qualifiers, registered `net/url` parser, ordered composition, same-layer overwrite warnings, trusted `PolicyEnvelope` constraints, and sensitive redaction.
 
 #### Production dogfooding
 
