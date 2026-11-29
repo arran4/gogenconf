@@ -526,6 +526,19 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		}
 	}
 	if strings.HasPrefix(toks[0].Raw, "[") {
+		if currSec != nil && currSec.Brace && len(toks) == 1 && isBracketListLiteral(toks[0].Raw) {
+			val, err := parseTokenExpr(toks[0])
+			if err != nil {
+				return failAt(toks[0].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous: true,
+				Value:     val,
+				Tokens:    toks,
+				Span:      toks[0].Span,
+				Origin:    OriginAuthored,
+			}, nil
+		}
 		return failAt(toks[0].Span, "mutation operators attach to the terminal target, not as a prefix")
 	}
 	bracketIdx := -1
@@ -558,7 +571,7 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 			return failAt(leaf.Span, "query-only statement is undefined; specify an explicit mutation operator")
 		}
 		valToks := toks[bracketIdx+1:]
-		if len(valToks) > 0 && strings.HasPrefix(valToks[0].Raw, "[") {
+		if len(valToks) > 0 && strings.HasPrefix(valToks[0].Raw, "[") && !isBracketListLiteral(valToks[0].Raw) {
 			return failAt(valToks[0].Span, "operation-before-query or separated bracket operators are not supported")
 		}
 		if leaf.Mutation.IsDelete() {
@@ -600,6 +613,19 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		}, nil
 	}
 	if len(toks) == 1 {
+		if currSec != nil && currSec.Brace {
+			val, err := parseTokenExpr(toks[0])
+			if err != nil {
+				return failAt(toks[0].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous: true,
+				Value:     val,
+				Tokens:    toks,
+				Span:      toks[0].Span,
+				Origin:    OriginAuthored,
+			}, nil
+		}
 		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
 		if err != nil {
 			return failAt(toks[0].Span, err.Error())
@@ -628,6 +654,20 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
 		if err != nil {
 			return failAt(toks[0].Span, err.Error())
+		}
+		if currSec != nil && currSec.Brace && seg0.TypeQualifier != "" && seg0.Name == "" {
+			val, err := parseTokenExpr(toks[1])
+			if err != nil {
+				return failAt(toks[1].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous:     true,
+				TypeQualifier: seg0.TypeQualifier,
+				Value:         val,
+				Tokens:        toks,
+				Span:          toks[0].Span,
+				Origin:        OriginAuthored,
+			}, nil
 		}
 		if !identifier(seg0.Name) {
 			return failAt(toks[0].Span, "invalid field name")
@@ -687,8 +727,26 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 	}, nil
 }
 
+func isBracketListLiteral(raw string) bool {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return false
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" {
+		return true
+	}
+	if strings.HasPrefix(inner, "?") {
+		return false
+	}
+	if _, ok := parseMutationOperator(inner); ok {
+		return false
+	}
+	_, err := ParseExpr(raw)
+	return err == nil
+}
+
 func hasBracketSuffixCandidate(raw string) bool {
-	if raw == "" || raw[0] == '`' {
+	if raw == "" || raw[0] == '`' || raw[0] == '[' {
 		return false
 	}
 	inDouble := false
@@ -789,6 +847,7 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 		inBacktick := false
 		parenDepth := 0
 		bracketDepth := 0
+		braceDepth := 0
 		quoteStyle := QuoteAuto
 		if line[i] == '"' {
 			quoteStyle = QuoteDouble
@@ -811,7 +870,7 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 						quoteStyle = QuoteAuto
 						continue
 					}
-					if parenDepth == 0 && bracketDepth == 0 {
+					if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
 						break
 					}
 					continue
@@ -858,7 +917,17 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 				i++
 				continue
 			}
-			if (c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 {
+			if c == '{' && parenDepth == 0 && bracketDepth == 0 {
+				braceDepth++
+				i++
+				continue
+			}
+			if c == '}' && braceDepth > 0 && parenDepth == 0 && bracketDepth == 0 {
+				braceDepth--
+				i++
+				continue
+			}
+			if (c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
 				break
 			}
 			i++
@@ -871,6 +940,9 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 		}
 		if bracketDepth > 0 {
 			return nil, failToken("unterminated bracket expression")
+		}
+		if braceDepth > 0 {
+			return nil, failToken("unterminated map expression")
 		}
 		if parenDepth > 0 {
 			return nil, failToken("unterminated call")
@@ -1383,6 +1455,9 @@ func findOpeningBrace(line string) (string, bool, bool, int, error) {
 					return strings.TrimSpace(line[:i]), true, true, i, nil
 				}
 			}
+			if hasBalancedBraceOnLine(line[i:]) {
+				return "", false, false, 0, nil
+			}
 			return "", false, false, 0, errors.New("unexpected tokens after '{'")
 		}
 	}
@@ -1393,6 +1468,51 @@ func findOpeningBrace(line string) (string, bool, bool, int, error) {
 		return "", false, false, 0, errors.New("unterminated backtick string")
 	}
 	return "", false, false, 0, nil
+}
+
+func hasBalancedBraceOnLine(s string) bool {
+	depth := 0
+	inQuote := false
+	inBacktick := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '`':
+			inBacktick = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				after := strings.TrimSpace(s[i+1:])
+				return after == "" || strings.HasPrefix(after, "#")
+			}
+		}
+	}
+	return false
 }
 
 func validPathComponent(s string) bool {
@@ -1634,6 +1754,12 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 	if p.input[p.pos] == '`' {
 		return p.rawQuoted()
 	}
+	if p.input[p.pos] == '[' {
+		return p.list()
+	}
+	if p.input[p.pos] == '{' {
+		return p.mapExpr()
+	}
 	start := p.pos
 	for p.pos < len(p.input) && isIdent(p.input[p.pos]) {
 		p.pos++
@@ -1687,10 +1813,10 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 	valueStart := p.pos
 	for p.pos < len(p.input) {
 		c := p.input[p.pos]
-		if argument && (c == ',' || c == ')') {
+		if argument && (c == ',' || c == ')' || c == ']' || c == '}') {
 			break
 		}
-		if c == '(' || c == ')' || c == '"' || c == '`' {
+		if c == '(' || c == ')' || c == '"' || c == '`' || c == '[' || c == ']' || c == '{' || c == '}' {
 			return nil, fmt.Errorf("quote literal punctuation at byte %d", p.pos)
 		}
 		p.pos++
@@ -1712,6 +1838,109 @@ func (p *exprParser) rawQuoted() (Expr, error) {
 		p.pos++
 	}
 	return nil, fmt.Errorf("unterminated raw string literal")
+}
+
+func (p *exprParser) list() (Expr, error) {
+	start := p.pos
+	p.pos++ // consume '['
+	p.depth++
+	defer func() { p.depth-- }()
+	var items []Expr
+	for {
+		p.space()
+		if p.pos >= len(p.input) {
+			return nil, fmt.Errorf("unterminated list at byte %d", start)
+		}
+		if p.input[p.pos] == ']' {
+			p.pos++
+			return List{
+				Items:  items,
+				Span:   p.spanAt(start),
+				Origin: OriginAuthored,
+			}, nil
+		}
+		item, err := p.parseExpr(true)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+		p.space()
+		if p.pos < len(p.input) && p.input[p.pos] == ',' {
+			p.pos++
+			p.space()
+		} else if p.pos < len(p.input) && p.input[p.pos] != ']' {
+			return nil, fmt.Errorf("expected ',' or ']' at byte %d", p.pos)
+		}
+	}
+}
+
+func (p *exprParser) mapExpr() (Expr, error) {
+	start := p.pos
+	p.pos++ // consume '{'
+	p.depth++
+	defer func() { p.depth-- }()
+	var entries []MapEntry
+	for {
+		p.space()
+		if p.pos >= len(p.input) {
+			return nil, fmt.Errorf("unterminated map at byte %d", start)
+		}
+		if p.input[p.pos] == '}' {
+			p.pos++
+			return Map{
+				Entries: entries,
+				Span:    p.spanAt(start),
+				Origin:  OriginAuthored,
+			}, nil
+		}
+		keyStart := p.pos
+		var key string
+		var keySpan Span
+		if p.input[p.pos] == '"' {
+			qExpr, err := p.quoted()
+			if err != nil {
+				return nil, err
+			}
+			lit, ok := qExpr.(Literal)
+			if !ok {
+				return nil, fmt.Errorf("invalid map key at byte %d", keyStart)
+			}
+			key = lit.Value
+			keySpan = lit.Span
+		} else {
+			for p.pos < len(p.input) && isIdent(p.input[p.pos]) {
+				p.pos++
+			}
+			if p.pos == keyStart {
+				return nil, fmt.Errorf("expected map key at byte %d", keyStart)
+			}
+			key = p.input[keyStart:p.pos]
+			keySpan = p.spanAt(keyStart)
+		}
+		p.space()
+		if p.pos < len(p.input) && (p.input[p.pos] == ':' || p.input[p.pos] == '=') {
+			p.pos++
+			p.space()
+		}
+		val, err := p.parseExpr(true)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, MapEntry{
+			Key:     key,
+			Value:   val,
+			KeySpan: keySpan,
+			Span:    p.spanAt(keyStart),
+			Origin:  OriginAuthored,
+		})
+		p.space()
+		if p.pos < len(p.input) && p.input[p.pos] == ',' {
+			p.pos++
+			p.space()
+		} else if p.pos < len(p.input) && p.input[p.pos] != '}' {
+			return nil, fmt.Errorf("expected ',' or '}' at byte %d", p.pos)
+		}
+	}
 }
 
 func (p *exprParser) quoted() (Expr, error) {
