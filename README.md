@@ -273,6 +273,12 @@ This delivers a full application lifecycle API with zero runtime dependency on `
 
 See the complete runnable example at [examples/generated/appconfig](examples/generated/appconfig/main.go).
 
+#### Schema-specific EBNF grammar & recursive-descent parser (#18, #49)
+
+When discovering configuration schemas directly from Go structs (`gogenconf.DiscoverGoModel`), `codegen` can also emit:
+- `codegen.GenerateGrammar(model)`: Produces a deterministic, auditable EBNF grammar specialized to the discovered structs, aliases, maps, slices, interfaces (`Impl:field`), mutation operators, and predicate forms.
+- `codegen.GenerateSchemaParser(model, opts)`: Generates a reflection-free recursive-descent parser, ordered layer composer, policy checker (`PolicyEnvelope`), and `Load` / `LoadDetailed` / `LoadDocument` / `LoadBytes` / `LoadFile` API directly from `*Model`, using the shared runtime AST/lexer (`RuntimeImport` or `SamePackageRuntime`) with zero `github.com/arran4/gogenconf` runtime dependency.
+
 #### Rich Go type mappings and lifecycle hooks (#15)
 
 `gogenconf` supports a comprehensive matrix of Go types for schema fields, mapped without reflection or runtime library dependencies:

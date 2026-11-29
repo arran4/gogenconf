@@ -495,35 +495,41 @@ func (s Schema) ToModel() (*Model, error) {
 		Kind:   KindStruct,
 		GoName: "Config",
 		GoType: "Config",
-		Fields: make([]FieldModel, 0, len(s.Sections)),
+		Fields: make([]FieldModel, 0, len(s.RootFields)+len(s.Sections)),
 	}
-	for _, sec := range s.Sections {
-		fields := make([]FieldModel, 0, len(sec.Fields))
-		for _, f := range sec.Fields {
-			var tm *TypeModel
-			if f.GoType != "" {
-				tm = schemaTypeToModel(f.GoType)
-			} else if !f.InputOnly {
-				tm = &TypeModel{Kind: KindScalar, GoType: "string"}
-			}
-			fields = append(fields, FieldModel{
-				Key:                 f.Key,
-				GoName:              f.GoName,
-				Type:                tm,
-				Default:             CloneExpr(f.Default),
-				Examples:            cloneExprs(f.Examples),
-				Documentation:       append([]string(nil), f.Documentation...),
-				Required:            f.Required,
-				Sensitive:           f.Sensitive,
-				RuntimeOnly:         f.RuntimeOnly,
-				InputOnly:           f.InputOnly,
-				Deprecated:          f.Deprecated,
-				Policy:              f.Policy,
-				Environment:         f.Environment,
-				EnvironmentNonEmpty: f.EnvironmentNonEmpty,
-			})
+	fieldToModel := func(f Field) FieldModel {
+		var tm *TypeModel
+		if f.GoType != "" {
+			tm = schemaTypeToModel(f.GoType)
+		} else if !f.InputOnly {
+			tm = &TypeModel{Kind: KindScalar, GoType: "string"}
 		}
-
+		return FieldModel{
+			Key:                 f.Key,
+			GoName:              f.GoName,
+			Type:                tm,
+			Default:             CloneExpr(f.Default),
+			Examples:            cloneExprs(f.Examples),
+			Documentation:       append([]string(nil), f.Documentation...),
+			Required:            f.Required,
+			Sensitive:           f.Sensitive,
+			RuntimeOnly:         f.RuntimeOnly,
+			InputOnly:           f.InputOnly,
+			Deprecated:          f.Deprecated,
+			Policy:              f.Policy,
+			Environment:         f.Environment,
+			EnvironmentNonEmpty: f.EnvironmentNonEmpty,
+		}
+	}
+	var secToField func(sec SectionDefinition) FieldModel
+	secToField = func(sec SectionDefinition) FieldModel {
+		fields := make([]FieldModel, 0, len(sec.Fields)+len(sec.Children))
+		for _, f := range sec.Fields {
+			fields = append(fields, fieldToModel(f))
+		}
+		for _, ch := range sec.Children {
+			fields = append(fields, secToField(ch))
+		}
 		goName := sec.GoName
 		if goName == "" {
 			goName = exportIdentifier(sec.Name)
@@ -541,7 +547,6 @@ func (s Schema) ToModel() (*Model, error) {
 			Repeated:      sec.Repeated,
 			ExampleNames:  append([]string(nil), sec.ExampleNames...),
 		}
-
 		fieldType := structType
 		if sec.Repeated {
 			fieldType = &TypeModel{
@@ -554,16 +559,22 @@ func (s Schema) ToModel() (*Model, error) {
 				ExampleNames:  append([]string(nil), sec.ExampleNames...),
 			}
 		}
-
-		root.Fields = append(root.Fields, FieldModel{
+		return FieldModel{
 			Key:           sec.Name,
 			GoName:        goName,
 			Type:          fieldType,
 			Documentation: append([]string(nil), sec.Documentation...),
-		})
+		}
+	}
+	for _, f := range s.RootFields {
+		root.Fields = append(root.Fields, fieldToModel(f))
+	}
+	for _, sec := range s.Sections {
+		root.Fields = append(root.Fields, secToField(sec))
 	}
 
 	m := &Model{
+		Identity:         s.Identity,
 		Version:          version,
 		Root:             root,
 		TypeParsers:      map[string]*ParserSpec{},

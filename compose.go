@@ -893,9 +893,37 @@ func applySectionToContainer(curr docContainer, sec *Section, basePath, layerNam
 
 	case MutationNone:
 		if existing == nil {
-			cloned := sec.Clone()
-			curr.addSec(cloned)
+			if isASTSliceSection(sec) || sec.EmptyBrace {
+				cloned := sec.Clone()
+				curr.addSec(cloned)
+				tracker.record(path, layerName, sec.Span, false)
+				return nil
+			}
+			shell := &Section{
+				Name:          sec.Name,
+				TypeQualifier: sec.TypeQualifier,
+				Quoted:        sec.Quoted,
+				Brace:         sec.Brace,
+				EmptyBrace:    sec.EmptyBrace,
+				Span:          sec.Span,
+				Origin:        sec.Origin,
+			}
+			curr.addSec(shell)
 			tracker.record(path, layerName, sec.Span, false)
+			for _, item := range sec.Items {
+				switch v := item.(type) {
+				case Entry:
+					if err := applyPathEntry(sectionSubContainer(shell), v, path, layerName, tracker); err != nil {
+						return err
+					}
+				case *Section:
+					if err := applySectionToContainer(sectionSubContainer(shell), v, path, layerName, tracker); err != nil {
+						return err
+					}
+				default:
+					shell.Items = append(shell.Items, item)
+				}
+			}
 			return nil
 		}
 		if existing.TypeQualifier != "" && sec.TypeQualifier != "" && existing.TypeQualifier != sec.TypeQualifier {

@@ -48,101 +48,123 @@ func GenerateMarkdown(s *m.Schema, opts DocOptions) ([]byte, error) {
 	fmt.Fprintf(&b, "# %s\n\n", title)
 	fmt.Fprintf(&b, "Configuration specification version: **%d**\n\n", s.Version)
 
-	if len(s.Sections) > 0 {
+	if len(s.RootFields) > 0 || len(s.Sections) > 0 {
 		fmt.Fprintf(&b, "## Contents\n\n")
+		if len(s.RootFields) > 0 {
+			fmt.Fprintf(&b, "- [Root Fields](#root-fields)\n")
+		}
 		for _, sec := range s.Sections {
 			fmt.Fprintf(&b, "- [%s](#%s)\n", sec.Name, strings.ToLower(sec.Name))
 		}
 		fmt.Fprintf(&b, "\n")
 	}
 
+	if len(s.RootFields) > 0 {
+		fmt.Fprintf(&b, "## Root Fields\n\n")
+		renderSchemaFieldsTable(&b, s.RootFields)
+	}
+
 	for _, sec := range s.Sections {
-		repNote := ""
-		if sec.Repeated {
-			repNote = " *(repeated section)*"
-		}
-		fmt.Fprintf(&b, "## %s%s\n\n", sec.Name, repNote)
-
-		for _, doc := range sec.Documentation {
-			fmt.Fprintf(&b, "%s\n\n", doc)
-		}
-
-		if sec.Repeated && len(sec.ExampleNames) > 0 {
-			fmt.Fprintf(&b, "Example instances: `%s`\n\n", strings.Join(sec.ExampleNames, "`, `"))
-		}
-
-		if len(sec.Fields) > 0 {
-			fmt.Fprintf(&b, "| Field | Type | Default | Attributes | Description |\n")
-			fmt.Fprintf(&b, "| --- | --- | --- | --- | --- |\n")
-
-			for _, f := range sec.Fields {
-				defStr := "-"
-				if f.Default != nil {
-					defStr = "`" + m.FormatExpr(f.Default) + "`"
-				}
-
-				var attrs []string
-				if f.Required {
-					attrs = append(attrs, "**Required**")
-				}
-				if f.Sensitive {
-					attrs = append(attrs, "Sensitive")
-				}
-				if f.RuntimeOnly {
-					attrs = append(attrs, "RuntimeOnly")
-				}
-				if f.InputOnly {
-					attrs = append(attrs, "InputOnly")
-				}
-				if f.Deprecated {
-					attrs = append(attrs, "Deprecated")
-				}
-				if f.Policy != "" {
-					attrs = append(attrs, "Policy: "+string(f.Policy))
-				}
-				if f.Environment != "" {
-					attrs = append(attrs, "Env: `"+f.Environment+"`")
-				}
-
-				attrStr := "-"
-				if len(attrs) > 0 {
-					attrStr = strings.Join(attrs, ", ")
-				}
-
-				docStr := strings.Join(f.Documentation, " ")
-				if docStr == "" {
-					docStr = "-"
-				}
-
-				fmt.Fprintf(&b, "| `%s` | `%s` | %s | %s | %s |\n",
-					f.Key, f.ResolvedGoType(), defStr, attrStr, docStr)
-			}
-			fmt.Fprintf(&b, "\n")
-
-			// Check for examples
-			hasExamples := false
-			for _, f := range sec.Fields {
-				if len(f.Examples) > 0 {
-					hasExamples = true
-					break
-				}
-			}
-
-			if hasExamples {
-				fmt.Fprintf(&b, "### %s Examples\n\n```text\nsection %s\n", sec.Name, sec.Name)
-				for _, f := range sec.Fields {
-					for _, ex := range f.Examples {
-						if ex != nil {
-							fmt.Fprintf(&b, "    %s %s\n", f.Key, m.FormatExpr(ex))
-						}
-					}
-				}
-				fmt.Fprintf(&b, "end\n```\n\n")
-			}
-		}
+		renderSchemaMarkdownSection(&b, sec, 2)
 	}
 
 	return []byte(b.String()), nil
+}
+
+func renderSchemaFieldsTable(b *strings.Builder, fields []m.Field) {
+	fmt.Fprintf(b, "| Field | Type | Default | Attributes | Description |\n")
+	fmt.Fprintf(b, "| --- | --- | --- | --- | --- |\n")
+
+	for _, f := range fields {
+		defStr := "-"
+		if f.Default != nil {
+			defStr = "`" + m.FormatExpr(f.Default) + "`"
+		}
+
+		var attrs []string
+		if f.Required {
+			attrs = append(attrs, "**Required**")
+		}
+		if f.Sensitive {
+			attrs = append(attrs, "Sensitive")
+		}
+		if f.RuntimeOnly {
+			attrs = append(attrs, "RuntimeOnly")
+		}
+		if f.InputOnly {
+			attrs = append(attrs, "InputOnly")
+		}
+		if f.Deprecated {
+			attrs = append(attrs, "Deprecated")
+		}
+		if f.Policy != "" {
+			attrs = append(attrs, "Policy: "+string(f.Policy))
+		}
+		if f.Environment != "" {
+			attrs = append(attrs, "Env: `"+f.Environment+"`")
+		}
+
+		attrStr := "-"
+		if len(attrs) > 0 {
+			attrStr = strings.Join(attrs, ", ")
+		}
+
+		docStr := strings.Join(f.Documentation, " ")
+		if docStr == "" {
+			docStr = "-"
+		}
+
+		fmt.Fprintf(b, "| `%s` | `%s` | %s | %s | %s |\n",
+			f.Key, f.ResolvedGoType(), defStr, attrStr, docStr)
+	}
+	fmt.Fprintf(b, "\n")
+}
+
+func renderSchemaMarkdownSection(b *strings.Builder, sec m.SectionDefinition, level int) {
+	if level > 6 {
+		level = 6
+	}
+	repNote := ""
+	if sec.Repeated {
+		repNote = " *(repeated section)*"
+	}
+	fmt.Fprintf(b, "%s %s%s\n\n", strings.Repeat("#", level), sec.Name, repNote)
+
+	for _, doc := range sec.Documentation {
+		fmt.Fprintf(b, "%s\n\n", doc)
+	}
+
+	if sec.Repeated && len(sec.ExampleNames) > 0 {
+		fmt.Fprintf(b, "Example instances: `%s`\n\n", strings.Join(sec.ExampleNames, "`, `"))
+	}
+
+	if len(sec.Fields) > 0 {
+		renderSchemaFieldsTable(b, sec.Fields)
+
+		hasExamples := false
+		for _, f := range sec.Fields {
+			if len(f.Examples) > 0 {
+				hasExamples = true
+				break
+			}
+		}
+
+		if hasExamples {
+			fmt.Fprintf(b, "%s %s Examples\n\n```text\nsection %s\n", strings.Repeat("#", level+1), sec.Name, sec.Name)
+			for _, f := range sec.Fields {
+				for _, ex := range f.Examples {
+					if ex != nil {
+						fmt.Fprintf(b, "    %s %s\n", f.Key, m.FormatExpr(ex))
+					}
+				}
+			}
+			fmt.Fprintf(b, "end\n```\n\n")
+		}
+	}
+
+	for _, ch := range sec.Children {
+		renderSchemaMarkdownSection(b, ch, level+1)
+	}
 }
 
 // GenerateManPage generates a roff/troff section 5 man page from schema metadata.
@@ -186,47 +208,66 @@ func GenerateManPage(s *m.Schema, opts ManOptions) ([]byte, error) {
 	fmt.Fprintf(&b, "%s is configured using a versioned declarative configuration file format.\n", app)
 	fmt.Fprintf(&b, ".SH SECTIONS\n")
 
+	if len(s.RootFields) > 0 {
+		fmt.Fprintf(&b, ".SS Root Fields\n")
+		renderManFields(&b, s.RootFields)
+	}
+
 	for _, sec := range s.Sections {
-		rep := ""
-		if sec.Repeated {
-			rep = " (repeated)"
-		}
-		fmt.Fprintf(&b, ".SS %s%s\n", sec.Name, rep)
-		for _, doc := range sec.Documentation {
-			fmt.Fprintf(&b, "%s\n.br\n", doc)
-		}
-
-		for _, f := range sec.Fields {
-			attrs := []string{f.ResolvedGoType()}
-			if f.Required {
-				attrs = append(attrs, "required")
-			}
-			if f.Default != nil {
-				attrs = append(attrs, "default: "+m.FormatExpr(f.Default))
-			}
-			if f.Sensitive {
-				attrs = append(attrs, "sensitive")
-			}
-			if f.Environment != "" {
-				attrs = append(attrs, "env: "+f.Environment)
-			}
-
-			fmt.Fprintf(&b, ".TP\n.B %s \\fR(%s)\\fR\n", f.Key, strings.Join(attrs, ", "))
-			for _, doc := range f.Documentation {
-				fmt.Fprintf(&b, "%s\n", doc)
-			}
-			for _, ex := range f.Examples {
-				if ex != nil {
-					fmt.Fprintf(&b, "Example: \\fI%s %s\\fR\n.br\n", f.Key, m.FormatExpr(ex))
-				}
-			}
-		}
+		renderManSchemaSection(&b, sec, "")
 	}
 
 	fmt.Fprintf(&b, ".SH SEE ALSO\n")
 	fmt.Fprintf(&b, "gogenconf(1)\n")
 
 	return []byte(b.String()), nil
+}
+
+func renderManFields(b *strings.Builder, fields []m.Field) {
+	for _, f := range fields {
+		attrs := []string{f.ResolvedGoType()}
+		if f.Required {
+			attrs = append(attrs, "required")
+		}
+		if f.Default != nil {
+			attrs = append(attrs, "default: "+m.FormatExpr(f.Default))
+		}
+		if f.Sensitive {
+			attrs = append(attrs, "sensitive")
+		}
+		if f.Environment != "" {
+			attrs = append(attrs, "env: "+f.Environment)
+		}
+
+		fmt.Fprintf(b, ".TP\n.B %s \\fR(%s)\\fR\n", f.Key, strings.Join(attrs, ", "))
+		for _, doc := range f.Documentation {
+			fmt.Fprintf(b, "%s\n", doc)
+		}
+		for _, ex := range f.Examples {
+			if ex != nil {
+				fmt.Fprintf(b, "Example: \\fI%s %s\\fR\n.br\n", f.Key, m.FormatExpr(ex))
+			}
+		}
+	}
+}
+
+func renderManSchemaSection(b *strings.Builder, sec m.SectionDefinition, prefix string) {
+	name := sec.Name
+	if prefix != "" {
+		name = prefix + "." + sec.Name
+	}
+	rep := ""
+	if sec.Repeated {
+		rep = " (repeated)"
+	}
+	fmt.Fprintf(b, ".SS %s%s\n", name, rep)
+	for _, doc := range sec.Documentation {
+		fmt.Fprintf(b, "%s\n.br\n", doc)
+	}
+	renderManFields(b, sec.Fields)
+	for _, ch := range sec.Children {
+		renderManSchemaSection(b, ch, name)
+	}
 }
 
 // GenerateSampleDoc returns the canonical sample configuration document bytes.
