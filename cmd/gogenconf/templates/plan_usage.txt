@@ -3,11 +3,14 @@ Usage: gogenconf plan [flags...] [file]
 
 Inspect the generation plan without writing files
 
-Reads a canonical declarative schema input and displays the resolved generation plan,
-including planned files, capabilities, and package layout.
+Discovers canonical Go configuration types (or reads an optional declarative
+schema document) and displays the resolved generation plan, including planned
+files, capabilities, and package layout.
 
 Examples:
 
+gogenconf plan --go ./config
+gogenconf plan --go ./config --json
 gogenconf plan --schema schema.conf
 gogenconf plan schema.conf --json
 
@@ -17,12 +20,14 @@ Subcommands:
 
 
 Flags:
-    --schema string      (default: "")      Path to declarative schema document
-    --out string         (default: ".")     Target output directory
-    --pkg string         (default: "")      Target Go package name
-    --readable, --json   (default: false)   Output machine JSON plan
-    --runtime, --free    (default: false)   Include standalone dependency runtime in plan
-    --sample             (default: false)   Include sample document in plan
+    --first, --go string   (default: "")      Go package directory or .go file for Go discovery
+    --root-type string     (default: "")      Root Go configuration struct name
+    --schema string        (default: "")      Path to optional declarative schema document
+    --out string           (default: ".")     Target output directory
+    --pkg string           (default: "")      Target Go package name
+    --readable, --json     (default: false)   Output machine JSON plan
+    --runtime, --free      (default: false)   Include standalone dependency runtime in plan
+    --sample               (default: false)   Include sample document in plan
 
 Positional Arguments:
-    [file]     Positional schema document path
+    [file]     Positional Go source or schema document path

@@ -20,6 +20,8 @@ var _ Cmd = (*Generate)(nil)
 type Generate struct {
 	*RootCmd
 	Flags         *flag.FlagSet
+	goSource      string
+	rootType      string
 	schema        string
 	file          string
 	out           string
@@ -78,6 +80,28 @@ func (c *Generate) Execute(args []string) (err error) {
 			_ = value
 			_ = hasValue
 			switch name {
+
+			case "goSource", "first", "go":
+				if !hasValue {
+					if i+1 < len(args) {
+						value = args[i+1]
+						i++
+					} else {
+						return fmt.Errorf("flag %s requires a value", name)
+					}
+				}
+				c.goSource = value
+
+			case "rootType", "root-type":
+				if !hasValue {
+					if i+1 < len(args) {
+						value = args[i+1]
+						i++
+					} else {
+						return fmt.Errorf("flag %s requires a value", name)
+					}
+				}
+				c.rootType = value
 
 			case "schema":
 				if !hasValue {
@@ -214,7 +238,12 @@ func (c *RootCmd) NewGenerate() *Generate {
 		SubCommands: make(map[string]func() Cmd),
 	}
 
-	set.StringVar(&v.schema, "schema", "", "Path to declarative schema document")
+	set.StringVar(&v.goSource, "first", "", "Go package directory or .go file for Go discovery")
+	set.StringVar(&v.goSource, "go", "", "Go package directory or .go file for Go discovery")
+
+	set.StringVar(&v.rootType, "root-type", "", "Root Go configuration struct name")
+
+	set.StringVar(&v.schema, "schema", "", "Path to optional declarative schema document")
 
 	set.StringVar(&v.out, "out", ".", "Output directory for generated artifacts")
 
@@ -232,7 +261,7 @@ func (c *RootCmd) NewGenerate() *Generate {
 
 	v.CommandAction = func(c *Generate) error {
 
-		err := cli.Generate(c.schema, c.file, c.out, c.pkg, c.check, c.clean, c.runtime, c.sample)
+		err := cli.Generate(c.goSource, c.rootType, c.schema, c.file, c.out, c.pkg, c.check, c.clean, c.runtime, c.sample)
 		if err != nil {
 			if errors.Is(err, cmd.ErrPrintHelp) {
 				c.Usage()

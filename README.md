@@ -536,8 +536,8 @@ supports `--help`/`-h`; root help describes the architecture and documentation.
 
 | Command | Arguments / flags | Behavior |
 | --- | --- | --- |
-| `gogenconf generate [FILE]` | `--schema`, `--out`, `--pkg`, `--check`, `--clean`, `--runtime`, `--sample` | Generate strongly typed Go models, binders, and runtime artifacts from a schema. |
-| `gogenconf plan [FILE]` | `--schema`, `--out`, `--pkg`, `--json`, `--runtime`, `--sample` | Inspect deterministic multi-file generation plan without modifying disk. |
+| `gogenconf generate [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--pkg`, `--check`, `--clean`, `--runtime`, `--sample` | Generate strongly typed Go models, binders, and runtime artifacts from Go source or a schema. |
+| `gogenconf plan [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--pkg`, `--json`, `--runtime`, `--sample` | Inspect deterministic multi-file generation plan without modifying disk. |
 | `gogenconf format [FILE]` | FILE defaults to `-` (stdin); `--write`, `--check` default false | Canonical stdout, atomic in-place write, or noncanonical check. |
 | `gogenconf validate [FILE]` | FILE defaults to stdin | Syntax/structure only, silent success. |
 | `gogenconf expr format [EXPRESSION]` | Omitted or `-` reads stdin | Canonical expression, no resolution. |
@@ -547,14 +547,17 @@ supports `--help`/`-h`; root help describes the architecture and documentation.
 | `gogenconf version` | No flags | Build version, commit, and date; dev/none/unknown for development builds. |
 
 ```sh
-# Generate Go configuration package from a schema:
+# Generate Go configuration package directly from Go types (Go-first):
+gogenconf generate --go ./config --root-type Config --out ./configgen --runtime
+
+# Or from an optional standalone schema document:
 gogenconf generate --schema schema.conf --out ./config
 
 # Verify generation is up to date in CI without writing files:
-gogenconf generate --check --schema schema.conf --out ./config
+gogenconf generate --check --go ./config --out ./configgen
 
 # Inspect planned files and capabilities:
-gogenconf plan --schema schema.conf --json
+gogenconf plan --go ./config --json
 
 # Format and validate syntax:
 gogenconf format service.conf

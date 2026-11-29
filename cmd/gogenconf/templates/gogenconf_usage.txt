@@ -20,18 +20,18 @@ Subcommands:
     expr format                              Canonicalize one unresolved expression
     expr validate                            Check expression grammar without resolving
     format                                   Canonicalize a document without resolving sources
+    generate                                 Generate Go models and bindings from Go source or an optional schema
+    plan                                     Inspect the generation plan without writing files
     template
     template export                          Export built-in templates to directory or txtar
     template layout                          Display built-in template layout
-    generate                                 Generate Go models and bindings from a schema
-    plan                                     Inspect the generation plan without writing files
     validate                                 Validate native syntax, not application schema
 {{else}}
     expr
     format     Canonicalize a document without resolving sources
-    template
-    generate   Generate Go models and bindings from a schema
+    generate   Generate Go models and bindings from Go source or an optional schema
     plan       Inspect the generation plan without writing files
+    template
     validate   Validate native syntax, not application schema
 {{end}}
     help         Print this help message

@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -323,5 +324,118 @@ func TestWriteToDirRefusesWritingToSymlink(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "refusing to write to unsafe symlink destination") {
 		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestPlanProjectGoFirstAndIsolatedModule(t *testing.T) {
+	tmpDir := t.TempDir()
+	goSrcDir := filepath.Join(tmpDir, "domain")
+	if err := os.MkdirAll(goSrcDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	domainSrc := `package domain
+
+// gogenconf:root identity=sampleapp version=1
+type Config struct {
+	Host     string              ` + "`gogenconf:\"default=localhost\"`" + `
+	Services map[string]Service
+	Mirrors  []string
+	APIToken string ` + "`gogenconf:\"sensitive\"`" + `
+}
+
+type Service struct {
+	Port int
+}
+`
+	if err := os.WriteFile(filepath.Join(goSrcDir, "config.go"), []byte(domainSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	consumerDir := filepath.Join(tmpDir, "consumer")
+	outDir := filepath.Join(consumerDir, "configgen")
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consumerDir, "go.mod"), []byte("module consumer.test/proj\n\ngo 1.25.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	opts := codegen.ProjectOptions{
+		GoDir:       goSrcDir,
+		RootType:    "Config",
+		OutputDir:   outDir,
+		Package:     "configgen",
+		EmitRuntime: true,
+		EmitSample:  true,
+	}
+	plan, err := codegen.PlanProject(opts)
+	if err != nil {
+		t.Fatalf("PlanProject Go-first failed: %v", err)
+	}
+	if err := plan.Execute(opts); err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	// Verify sample.conf uses field-first syntax and redacts sensitive fields.
+	sampleData, err := os.ReadFile(filepath.Join(outDir, "sample.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(sampleData), "mirrors {") || !strings.Contains(string(sampleData), "[REDACTED]") {
+		t.Fatalf("unexpected sample.conf:\n%s", string(sampleData))
+	}
+
+	// Verify CheckOnly passes immediately after Execute.
+	opts.CheckOnly = true
+	if err := plan.Execute(opts); err != nil {
+		t.Fatalf("CheckOnly failed: %v", err)
+	}
+
+	// Verify isolated module builds and binds without importing github.com/arran4/gogenconf.
+	mainSrc := `package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"consumer.test/proj/configgen"
+)
+
+func main() {
+	doc, err := configgen.ParseNamed(strings.NewReader("config for sampleapp version 1\nservices api port 9090\nmirrors {\n\thttps://a.example.test/\n}\n"), "test.ggc")
+	if err != nil {
+		panic(err)
+	}
+	cfg, err := configgen.Bind(context.Background(), doc, nil, nil)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("host=%s port=%d mirrors=%d\n", cfg.Host, cfg.Services["api"].Port, len(cfg.Mirrors))
+}
+`
+	if err := os.WriteFile(filepath.Join(consumerDir, "main.go"), []byte(mainSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("go", "list", "-deps", "./...")
+	cmd.Dir = consumerDir
+	cmd.Env = append(os.Environ(), "GOWORK=off")
+	depsOut, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps failed: %v\n%s", err, depsOut)
+	}
+	if strings.Contains(string(depsOut), "github.com/arran4/gogenconf") {
+		t.Fatalf("generated package illegally depends on gogenconf:\n%s", depsOut)
+	}
+
+	runCmd := exec.Command("go", "run", ".")
+	runCmd.Dir = consumerDir
+	runCmd.Env = append(os.Environ(), "GOWORK=off")
+	runOut, err := runCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go run failed: %v\n%s", err, runOut)
+	}
+	if strings.TrimSpace(string(runOut)) != "host=localhost port=9090 mirrors=1" {
+		t.Fatalf("unexpected stdout: %q", string(runOut))
 	}
 }
