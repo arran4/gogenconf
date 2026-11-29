@@ -27,6 +27,12 @@ type Options struct {
 	// When provided, generated model and binder import RuntimeImport instead of LibraryImport,
 	// eliminating all runtime dependency on gogenconf.
 	RuntimeImport string
+	// SamePackageRuntime omits the external runtime import and references generated
+	// runtime symbols in the same target package without a qualifier.
+	SamePackageRuntime bool
+	// SkipModel omits emitting duplicate Go struct/interface type declarations when
+	// types are already authored in the target Go package.
+	SkipModel bool
 	// EmitAppAPI enables emission of the schema-specialized application configuration API
 	// (loading, saving, validation, enrichment, inspection, metadata, and migrations).
 	EmitAppAPI bool
@@ -279,11 +285,15 @@ func expression(e m.Expr) (string, error) {
 }
 
 func expressionWithPkg(e m.Expr, pkg string) (string, error) {
+	qual := pkg
+	if qual != "" && !strings.HasSuffix(qual, ".") {
+		qual += "."
+	}
 	switch v := e.(type) {
 	case nil:
 		return "nil", nil
 	case m.Literal:
-		return pkg + ".Literal{Value:" + strconv.Quote(v.Value) + "}", nil
+		return qual + "Literal{Value:" + strconv.Quote(v.Value) + "}", nil
 	case *m.Literal:
 		return expressionWithPkg(*v, pkg)
 	case m.Call:
@@ -295,7 +305,7 @@ func expressionWithPkg(e m.Expr, pkg string) (string, error) {
 			}
 			args = append(args, r)
 		}
-		return pkg + ".Call{Name:" + strconv.Quote(v.Name) + ",Args:[]" + pkg + ".Expr{" + strings.Join(args, ",") + "}}", nil
+		return qual + "Call{Name:" + strconv.Quote(v.Name) + ",Args:[]" + qual + "Expr{" + strings.Join(args, ",") + "}}", nil
 	case *m.Call:
 		return expressionWithPkg(*v, pkg)
 	case m.List:
@@ -307,7 +317,7 @@ func expressionWithPkg(e m.Expr, pkg string) (string, error) {
 			}
 			items = append(items, r)
 		}
-		return pkg + ".List{Items:[]" + pkg + ".Expr{" + strings.Join(items, ",") + "}}", nil
+		return qual + "List{Items:[]" + qual + "Expr{" + strings.Join(items, ",") + "}}", nil
 	case *m.List:
 		if v == nil {
 			return "nil", nil
@@ -320,9 +330,9 @@ func expressionWithPkg(e m.Expr, pkg string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			entries = append(entries, pkg+".MapEntry{Key:"+strconv.Quote(en.Key)+",Value:"+r+"}")
+			entries = append(entries, qual+"MapEntry{Key:"+strconv.Quote(en.Key)+",Value:"+r+"}")
 		}
-		return pkg + ".Map{Entries:[]" + pkg + ".MapEntry{" + strings.Join(entries, ",") + "}}", nil
+		return qual + "Map{Entries:[]" + qual + "MapEntry{" + strings.Join(entries, ",") + "}}", nil
 	case *m.Map:
 		if v == nil {
 			return "nil", nil
