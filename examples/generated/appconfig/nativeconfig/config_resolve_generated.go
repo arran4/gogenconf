@@ -168,6 +168,49 @@ func (r *Registry) ResolveAs(ctx context.Context, expr Expr, want reflect.Type) 
 		return value, nil
 	case *Call:
 		return r.ResolveAs(ctx, *e, want)
+	case List:
+		if want == nil || want.Kind() != reflect.Slice {
+			return nil, fmt.Errorf("list literal does not match target type %s", want)
+		}
+		slice := reflect.MakeSlice(want, len(e.Items), len(e.Items))
+		elemType := want.Elem()
+		for i, item := range e.Items {
+			val, err := r.ResolveAs(ctx, item, elemType)
+			if err != nil {
+				return nil, fmt.Errorf("item %d: %w", i, err)
+			}
+			slice.Index(i).Set(reflect.ValueOf(val))
+		}
+		return slice.Interface(), nil
+	case *List:
+		if e == nil {
+			return reflect.Zero(want).Interface(), nil
+		}
+		return r.ResolveAs(ctx, *e, want)
+	case Map:
+		if want == nil || want.Kind() != reflect.Map {
+			return nil, fmt.Errorf("map literal does not match target type %s", want)
+		}
+		mp := reflect.MakeMapWithSize(want, len(e.Entries))
+		keyType := want.Key()
+		valType := want.Elem()
+		for _, entry := range e.Entries {
+			kVal, err := convertString(entry.Key, keyType)
+			if err != nil {
+				return nil, fmt.Errorf("map key %q: %w", entry.Key, err)
+			}
+			vVal, err := r.ResolveAs(ctx, entry.Value, valType)
+			if err != nil {
+				return nil, fmt.Errorf("map entry %q: %w", entry.Key, err)
+			}
+			mp.SetMapIndex(reflect.ValueOf(kVal), reflect.ValueOf(vVal))
+		}
+		return mp.Interface(), nil
+	case *Map:
+		if e == nil {
+			return reflect.Zero(want).Interface(), nil
+		}
+		return r.ResolveAs(ctx, *e, want)
 	default:
 		return nil, fmt.Errorf("unsupported expression %T", expr)
 	}
@@ -207,6 +250,12 @@ func convertString(value string, want reflect.Type) (any, error) {
 			return nil, err
 		}
 		return target.Elem().Interface(), nil
+	}
+
+	// External opaque types like *regexp.Regexp or regexp.Regexp must never
+	// be implicitly inferred via encoding.TextUnmarshaler.
+	if want.String() == "regexp.Regexp" || want.String() == "*regexp.Regexp" {
+		return nil, fmt.Errorf("type %s requires an explicit registered parser", want)
 	}
 
 	// Check encoding.TextUnmarshaler interface

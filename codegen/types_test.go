@@ -46,10 +46,12 @@ func TestClassifyType(t *testing.T) {
 		{typeStr: "Port", wantKind: codegen.TypeKindCustom},
 		{typeStr: "custom.MyType", wantKind: codegen.TypeKindCustom},
 		{typeStr: "*custom.MyType", wantKind: codegen.TypeKindCustom, wantPtr: true},
+		{typeStr: "map[string]int", wantKind: codegen.TypeKindInt},
+		{typeStr: "[$]string", wantKind: codegen.TypeKindString},
 		// Invalid / unsupported types
 		{typeStr: "complex128", wantErr: true},
 		{typeStr: "chan int", wantErr: true},
-		{typeStr: "map[string]int", wantErr: true},
+		{typeStr: "map[string]", wantErr: true},
 		{typeStr: "func()", wantErr: true},
 		{typeStr: "[4]int", wantErr: true},
 		{typeStr: "unexported_type", wantErr: true},
@@ -126,7 +128,7 @@ func TestStandaloneModuleTypesAndLifecycle(t *testing.T) {
 	// 2. Generate application-owned native runtime into internal/nativeconfig
 	runtimeFiles, err := codegen.GenerateRuntime(codegen.RuntimeOptions{
 		Package:      "nativeconfig",
-		Capabilities: []codegen.Capability{codegen.CapabilityParser, codegen.CapabilityFormatter, codegen.CapabilityResolver, codegen.CapabilityProvider},
+		Capabilities: codegen.FullRuntimeCapabilities(),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -246,7 +248,7 @@ func TestTypesAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Defaults load
-	cfg, err := appconfig.Load(ctx, appconfig.Seed())
+	cfg, err := appconfig.LoadDocument(ctx, appconfig.Seed())
 	if err != nil {
 		t.Fatalf("Load(Seed()) failed: %v", err)
 	}
@@ -373,6 +375,281 @@ end
 	}
 	if strings.Contains(string(depsOut), "github.com/arran4/gogenconf") {
 		t.Fatalf("standalone module illegally depends on github.com/arran4/gogenconf:\n%s", string(depsOut))
+	}
+}
+
+func TestGenerateFromModelGoFirstAndCustomParsers(t *testing.T) {
+	goSrc := `// gogenconf:identity go2gentoo
+// gogenconf:version 1
+// gogenconf:type-parser *url.URL net/url.Parse
+package cfgdomain
+
+import "net/url"
+
+func ParseFieldURL(s string) (*url.URL, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" {
+		u.Scheme = "https"
+	}
+	return u, nil
+}
+
+func FormatURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.String()
+}
+
+type Database interface {
+	DSN() string
+}
+
+type MySQL struct {
+	Host string
+	Port int
+}
+
+func (m *MySQL) DSN() string { return m.Host }
+
+type SQLite struct {
+	Path string
+}
+
+func (s SQLite) DSN() string { return s.Path }
+
+func NewDefaultJob() Job {
+	return Job{Retries: 7}
+}
+
+// gogenconf:initializer NewDefaultJob
+type Job struct {
+	Command string
+	Retries int
+}
+
+type Service struct {
+	Enabled bool
+	Port    int
+}
+
+// gogenconf:root
+type Config struct {
+	// gogenconf:parser ParseFieldURL
+	Mirrors []*url.URL
+	// gogenconf:formatter FormatURL
+	Homepage   *url.URL
+	Services   map[string]Service
+	Jobs       []Job
+	MaxRetries *int
+	// gogenconf:impl MySQL
+	// gogenconf:impl SQLite
+	Database Database
+}
+`
+	model, err := m.DiscoverGoModel(m.GoDiscoveryOptions{
+		Files: map[string]string{"domain.go": goSrc},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverGoModel failed: %v", err)
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/gofirstconsumer\n\ngo 1.25.0\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	rtFiles, err := codegen.GenerateRuntime(codegen.RuntimeOptions{
+		Package:      "nativeconfig",
+		Capabilities: codegen.FullRuntimeCapabilities(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rtFiles.WriteToDir(filepath.Join(dir, "nativeconfig")); err != nil {
+		t.Fatal(err)
+	}
+
+	bindCode, err := codegen.GenerateFromModel(model, codegen.Options{
+		Package:       "cfgdomain",
+		RuntimeImport: "example.com/gofirstconsumer/nativeconfig",
+	})
+	if err != nil {
+		t.Fatalf("GenerateFromModel failed: %v", err)
+	}
+	if strings.Contains(string(bindCode), "github.com/arran4/gogenconf") {
+		t.Fatalf("generated model code illegally imports github.com/arran4/gogenconf")
+	}
+
+	cfgDir := filepath.Join(dir, "cfgdomain")
+	if err := os.MkdirAll(cfgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	helpersOnly := `package cfgdomain
+
+import "net/url"
+
+func ParseFieldURL(s string) (*url.URL, error) {
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, err
+	}
+	if u.Scheme == "" {
+		u.Scheme = "https"
+	}
+	return u, nil
+}
+
+func FormatURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return u.String()
+}
+
+func NewDefaultJob() Job {
+	return Job{Retries: 7}
+}
+
+func (m *MySQL) DSN() string { return m.Host }
+func (s SQLite) DSN() string { return s.Path }
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "helpers.go"), []byte(helpersOnly), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "config_model_generated.go"), bindCode, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	consumerTest := `package cfgdomain_test
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"example.com/gofirstconsumer/cfgdomain"
+	"example.com/gofirstconsumer/nativeconfig"
+)
+
+func TestModelBindAllConstructs(t *testing.T) {
+	input := ` + "`" + `config for go2gentoo version 1
+
+mirrors {
+    example.test/a
+    https://b.example.test/path?x=1
+}
+
+homepage https://home.example.test/
+
+services web enabled true
+services web port 8080
+
+jobs {
+    {
+        command sync
+    }
+    {
+        command cleanup
+        retries 1
+    }
+}
+
+max_retries 0
+
+MySQL:database host db.example.test
+MySQL:database port 3306
+` + "`" + `
+	doc, err := nativeconfig.ParseNamed(strings.NewReader(input), "app.ggc")
+	if err != nil {
+		t.Fatalf("ParseNamed failed: %v", err)
+	}
+	cfg, err := cfgdomain.Bind(context.Background(), doc, nil, nil)
+	if err != nil {
+		t.Fatalf("Bind failed: %v", err)
+	}
+	if len(cfg.Mirrors) != 2 || cfg.Mirrors[0].String() != "https://example.test/a" || cfg.Mirrors[1].String() != "https://b.example.test/path?x=1" {
+		t.Fatalf("mirrors mismatch: %+v", cfg.Mirrors)
+	}
+	if cfg.Homepage == nil || cfg.Homepage.String() != "https://home.example.test/" {
+		t.Fatalf("homepage mismatch: %v", cfg.Homepage)
+	}
+	if formatted, err := cfgdomain.Format_root_homepage(cfg.Homepage); err != nil || formatted != "https://home.example.test/" {
+		t.Fatalf("Format_root_homepage mismatch: %q, %v", formatted, err)
+	}
+	if !cfg.Services["web"].Enabled || cfg.Services["web"].Port != 8080 {
+		t.Fatalf("services[web] mismatch: %+v", cfg.Services["web"])
+	}
+	// First job inherits Retries: 7 from NewDefaultJob() initializer; second overrides to 1.
+	if len(cfg.Jobs) != 2 || cfg.Jobs[0].Retries != 7 || cfg.Jobs[1].Retries != 1 {
+		t.Fatalf("jobs mismatch: %+v", cfg.Jobs)
+	}
+	if cfg.MaxRetries == nil || *cfg.MaxRetries != 0 {
+		t.Fatalf("expected explicit *0 for MaxRetries, got %v", cfg.MaxRetries)
+	}
+	mysql, ok := cfg.Database.(*cfgdomain.MySQL)
+	if !ok || mysql.Host != "db.example.test" || mysql.Port != 3306 {
+		t.Fatalf("database MySQL mismatch: %#v", cfg.Database)
+	}
+
+	// Bad URL error retains path and index provenance.
+	badDoc, err := nativeconfig.ParseNamed(strings.NewReader("config for go2gentoo version 1\nmirrors {\n    https://example.test:badport\n}\n"), "bad.ggc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgdomain.Bind(context.Background(), badDoc, nil, nil); err == nil || !strings.Contains(err.Error(), "mirrors[0]") {
+		t.Fatalf("expected mirrors[0] provenance error, got %v", err)
+	}
+
+	// Missing Type: qualifier on interface must fail closed.
+	noQualDoc, err := nativeconfig.ParseNamed(strings.NewReader("config for go2gentoo version 1\ndatabase {\n    host localhost\n}\n"), "noqual.ggc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfgdomain.Bind(context.Background(), noQualDoc, nil, nil); err == nil || !strings.Contains(err.Error(), "requires explicit Type: qualifier") {
+		t.Fatalf("expected interface qualifier error, got %v", err)
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "model_bind_test.go"), []byte(consumerTest), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	depsCmd := exec.Command("go", "list", "-deps", "./cfgdomain")
+	depsCmd.Dir = dir
+	depsOut, err := depsCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps failed: %v\n%s", err, depsOut)
+	}
+	if strings.Contains(string(depsOut), "github.com/arran4/gogenconf") {
+		t.Fatalf("generated consumer illegally imports gogenconf:\n%s", depsOut)
+	}
+
+	cmd := exec.Command("go", "test", "-v", "./cfgdomain")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test in generated Go-first consumer failed: %v\n%s", err, out)
+	}
+
+	// Verify unregistered external type fails before generating code.
+	badModel := &m.Model{
+		Version: 1,
+		Root: &m.TypeModel{
+			Kind:   m.KindStruct,
+			GoType: "Config",
+			Fields: []m.FieldModel{
+				{
+					Key:    "pattern",
+					GoName: "Pattern",
+					Type:   &m.TypeModel{Kind: m.KindScalar, GoType: "*regexp.Regexp", ImportPath: "regexp"},
+				},
+			},
+		},
+	}
+	if _, err := codegen.GenerateFromModel(badModel, codegen.Options{Package: "badcfg"}); err == nil || !strings.Contains(err.Error(), "requires an explicit registered parser") {
+		t.Fatalf("expected unregistered external type rejection, got %v", err)
 	}
 }
 

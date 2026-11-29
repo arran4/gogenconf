@@ -88,10 +88,8 @@ func Validate(s m.Schema) error {
 				return err
 			}
 			if f.Default != nil {
-				if lit, ok := f.Default.(m.Literal); ok {
-					if err := ValidateTypeDefault(ti, lit.Value); err != nil {
-						return fmt.Errorf("%s.%s: %w", sec.Name, f.Key, err)
-					}
+				if err := ValidateExprDefault(ti, f.Default); err != nil {
+					return fmt.Errorf("%s.%s: %w", sec.Name, f.Key, err)
 				}
 			}
 			if f.Policy != m.Eager && f.Policy != m.ProviderBacked {
@@ -106,125 +104,6 @@ func Validate(s m.Schema) error {
 		}
 	}
 	return nil
-}
-
-func supportedGeneratedType(goType string) bool {
-	elem, kind := m.ParseType(goType)
-	if kind != m.CollectionNone {
-		return supportedGeneratedType(elem)
-	}
-	switch strings.TrimSpace(goType) {
-	case "string", "[]byte", "bool",
-		"int", "int8", "int16", "int32", "int64",
-		"uint", "uint8", "uint16", "uint32", "uint64",
-		"float32", "float64":
-		return true
-	default:
-		return false
-	}
-}
-
-func validateGeneratedDefault(goType string, expr m.Expr) error {
-	if expr == nil {
-		return nil
-	}
-	elem, kind := m.ParseType(goType)
-	if kind == m.CollectionOrdered {
-		switch v := expr.(type) {
-		case m.List:
-			for _, item := range v.Items {
-				if err := validateGeneratedDefault(elem, item); err != nil {
-					return err
-				}
-			}
-			return nil
-		case *m.List:
-			if v == nil {
-				return nil
-			}
-			return validateGeneratedDefault(goType, *v)
-		case m.Literal:
-			for _, item := range strings.Split(v.Value, ",") {
-				if err := validateGeneratedDefault(elem, m.Literal{Value: item}); err != nil {
-					return err
-				}
-			}
-			return nil
-		case *m.Literal:
-			if v == nil {
-				return nil
-			}
-			return validateGeneratedDefault(goType, *v)
-		default:
-			return fmt.Errorf("ordered default requires a list")
-		}
-	}
-	if kind == m.CollectionKeyed {
-		switch v := expr.(type) {
-		case m.Map:
-			for _, entry := range v.Entries {
-				if err := validateGeneratedDefault(elem, entry.Value); err != nil {
-					return err
-				}
-			}
-			return nil
-		case *m.Map:
-			if v == nil {
-				return nil
-			}
-			return validateGeneratedDefault(goType, *v)
-		default:
-			return fmt.Errorf("keyed default requires a map")
-		}
-	}
-	lit, ok := expr.(m.Literal)
-	if !ok {
-		if ptr, ok := expr.(*m.Literal); ok && ptr != nil {
-			lit = *ptr
-		} else {
-			return nil // resolver expressions are validated at load time.
-		}
-	}
-	_, err := parseLiteral(goType, lit.Value)
-	return err
-}
-
-// parseLiteral validates parser widths during generation. It deliberately
-// returns only an error: emitted code performs the corresponding conversion
-// so generated applications do not depend on this package at runtime.
-func parseLiteral(goType, value string) (any, error) {
-	switch goType {
-	case "string", "[]byte":
-		return value, nil
-	case "bool":
-		return strconv.ParseBool(value)
-	case "int":
-		return strconv.ParseInt(value, 0, strconv.IntSize)
-	case "int8":
-		return strconv.ParseInt(value, 0, 8)
-	case "int16":
-		return strconv.ParseInt(value, 0, 16)
-	case "int32":
-		return strconv.ParseInt(value, 0, 32)
-	case "int64":
-		return strconv.ParseInt(value, 0, 64)
-	case "uint":
-		return strconv.ParseUint(value, 0, strconv.IntSize)
-	case "uint8":
-		return strconv.ParseUint(value, 0, 8)
-	case "uint16":
-		return strconv.ParseUint(value, 0, 16)
-	case "uint32":
-		return strconv.ParseUint(value, 0, 32)
-	case "uint64":
-		return strconv.ParseUint(value, 0, 64)
-	case "float32":
-		return strconv.ParseFloat(value, 32)
-	case "float64":
-		return strconv.ParseFloat(value, 64)
-	default:
-		return nil, fmt.Errorf("unsupported generated type %q", goType)
-	}
 }
 
 // emitGeneratedDefault emits only static conversion code. Keeping this in the
@@ -556,8 +435,13 @@ func generate(s m.Schema, o Options, model, binder bool) ([]byte, error) {
 			}
 			dest := "c." + sec.GoName + "." + f.GoName
 			ti, _ := ClassifyType(f.GoType)
-			if v, ok := f.Default.(m.Literal); ok {
-				emitTypedDefaultValue(p, dest, ti, strconv.Quote(v.Value), sec.Name+"."+f.Key, f.Sensitive)
+			if f.Default != nil {
+				if v, ok := literalValue(f.Default); ok {
+					emitTypedDefaultValue(p, dest, ti, strconv.Quote(v), sec.Name+"."+f.Key, f.Sensitive)
+				} else if ti.IsSlice || ti.IsMap {
+					emitGeneratedDefault(p, dest, f.GoType, f.Default, sec.Name+"."+f.Key, f.Sensitive)
+					p("\n")
+				}
 			}
 			if f.Environment != "" {
 				p("if lookup!=nil{if v,ok:=lookup(%q);ok", f.Environment)
@@ -593,7 +477,7 @@ func generate(s m.Schema, o Options, model, binder bool) ([]byte, error) {
 			if f.Policy == m.ProviderBacked {
 				p("%s.%s=%s.FieldProvider[%s](r,e,%q,%t)\n", dest, f.GoName, rtAlias, f.GoType, sec.Name+"."+f.Key, f.Sensitive)
 			} else {
-				p("value,err:=%s.ResolveField[%s](ctx,r,e,%q,%t)\n", rtAlias, f.GoType, sec.Name+"."+f.Key, f.Sensitive)
+				p("value,err:=%s.ResolveField[%s](ctx,r,e,%q,%t)\n", rtAlias, f.ResolvedGoType(), sec.Name+"."+f.Key, f.Sensitive)
 				p("if err!=nil{return %sConfig{},err}\n", qual)
 				if f.Sensitive {
 					p("if s,ok:=any(&value).(interface{SanitizeConfig()error});ok{if err:=s.SanitizeConfig();err!=nil{return %sConfig{},fmt.Errorf(\"sanitize %%s: failed\", %q)}}\n", qual, sec.Name+"."+f.Key)
