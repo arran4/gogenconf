@@ -23,17 +23,44 @@ const (
 	CollectionKeyed   CollectionKind = "map"  // [$]T: string-keyed map ($ is shorthand for string key)
 )
 
+// ParseMapType extracts the key and element types from a map signature
+// ("[$]T" or "map[K]V").
+func ParseMapType(goType string) (keyType, elemType string, ok bool) {
+	trimmed := strings.TrimSpace(goType)
+	if strings.HasPrefix(trimmed, "[$]") {
+		return "string", strings.TrimSpace(trimmed[3:]), true
+	}
+	if !strings.HasPrefix(trimmed, "map[") {
+		return "", "", false
+	}
+	depth := 0
+	for i := 3; i < len(trimmed); i++ {
+		switch trimmed[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				keyType = strings.TrimSpace(trimmed[4:i])
+				elemType = strings.TrimSpace(trimmed[i+1:])
+				if keyType == "" || elemType == "" {
+					return "", "", false
+				}
+				return keyType, elemType, true
+			}
+		}
+	}
+	return "", "", false
+}
+
 // ParseType inspects a schema type signature and classifies its collection kind
 // and element type. In gogenconf schema conventions:
 //   - "[]T" indicates an ordered collection of T
-//   - "[$]T" or "map[string]T" indicates a string-keyed map of T ($ is shorthand for string key)
+//   - "[$]T" or "map[K]T" indicates a keyed map of T ($ is shorthand for string key)
 func ParseType(goType string) (elemType string, kind CollectionKind) {
 	trimmed := strings.TrimSpace(goType)
-	if strings.HasPrefix(trimmed, "[$]") {
-		return strings.TrimSpace(trimmed[3:]), CollectionKeyed
-	}
-	if strings.HasPrefix(trimmed, "map[string]") {
-		return strings.TrimSpace(trimmed[len("map[string]"):len(trimmed)]), CollectionKeyed
+	if _, elem, ok := ParseMapType(trimmed); ok {
+		return elem, CollectionKeyed
 	}
 	if strings.HasPrefix(trimmed, "[]") && !strings.HasPrefix(trimmed, "[]byte") {
 		return strings.TrimSpace(trimmed[2:]), CollectionOrdered
@@ -91,6 +118,9 @@ func (f Field) ElementType() string {
 
 // ResolvedGoType returns the standard Go type representation for code generation.
 func (f Field) ResolvedGoType() string {
+	if key, elem, ok := ParseMapType(f.GoType); ok {
+		return "map[" + key + "]" + elem
+	}
 	elem, kind := ParseType(f.GoType)
 	switch kind {
 	case CollectionKeyed:

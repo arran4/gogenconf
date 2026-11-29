@@ -526,6 +526,19 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		}
 	}
 	if strings.HasPrefix(toks[0].Raw, "[") {
+		if currSec != nil && currSec.Brace && len(toks) == 1 && isBracketListLiteral(toks[0].Raw) {
+			val, err := parseTokenExpr(toks[0])
+			if err != nil {
+				return failAt(toks[0].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous: true,
+				Value:     val,
+				Tokens:    toks,
+				Span:      toks[0].Span,
+				Origin:    OriginAuthored,
+			}, nil
+		}
 		return failAt(toks[0].Span, "mutation operators attach to the terminal target, not as a prefix")
 	}
 	bracketIdx := -1
@@ -558,7 +571,7 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 			return failAt(leaf.Span, "query-only statement is undefined; specify an explicit mutation operator")
 		}
 		valToks := toks[bracketIdx+1:]
-		if len(valToks) > 0 && strings.HasPrefix(valToks[0].Raw, "[") {
+		if len(valToks) > 0 && strings.HasPrefix(valToks[0].Raw, "[") && !isBracketListLiteral(valToks[0].Raw) {
 			return failAt(valToks[0].Span, "operation-before-query or separated bracket operators are not supported")
 		}
 		if leaf.Mutation.IsDelete() {
@@ -600,6 +613,19 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		}, nil
 	}
 	if len(toks) == 1 {
+		if currSec != nil && currSec.Brace {
+			val, err := parseTokenExpr(toks[0])
+			if err != nil {
+				return failAt(toks[0].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous: true,
+				Value:     val,
+				Tokens:    toks,
+				Span:      toks[0].Span,
+				Origin:    OriginAuthored,
+			}, nil
+		}
 		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
 		if err != nil {
 			return failAt(toks[0].Span, err.Error())
@@ -628,6 +654,20 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
 		if err != nil {
 			return failAt(toks[0].Span, err.Error())
+		}
+		if currSec != nil && currSec.Brace && seg0.TypeQualifier != "" && seg0.Name == "" {
+			val, err := parseTokenExpr(toks[1])
+			if err != nil {
+				return failAt(toks[1].Span, "invalid expression: "+err.Error())
+			}
+			return Entry{
+				Anonymous:     true,
+				TypeQualifier: seg0.TypeQualifier,
+				Value:         val,
+				Tokens:        toks,
+				Span:          toks[0].Span,
+				Origin:        OriginAuthored,
+			}, nil
 		}
 		if !identifier(seg0.Name) {
 			return failAt(toks[0].Span, "invalid field name")
@@ -687,8 +727,26 @@ func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry
 	}, nil
 }
 
+func isBracketListLiteral(raw string) bool {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' {
+		return false
+	}
+	inner := strings.TrimSpace(raw[1 : len(raw)-1])
+	if inner == "" {
+		return true
+	}
+	if strings.HasPrefix(inner, "?") {
+		return false
+	}
+	if _, ok := parseMutationOperator(inner); ok {
+		return false
+	}
+	_, err := ParseExpr(raw)
+	return err == nil
+}
+
 func hasBracketSuffixCandidate(raw string) bool {
-	if raw == "" || raw[0] == '`' {
+	if raw == "" || raw[0] == '`' || raw[0] == '[' {
 		return false
 	}
 	inDouble := false
@@ -789,6 +847,7 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 		inBacktick := false
 		parenDepth := 0
 		bracketDepth := 0
+		braceDepth := 0
 		quoteStyle := QuoteAuto
 		if line[i] == '"' {
 			quoteStyle = QuoteDouble
@@ -811,7 +870,7 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 						quoteStyle = QuoteAuto
 						continue
 					}
-					if parenDepth == 0 && bracketDepth == 0 {
+					if parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
 						break
 					}
 					continue
@@ -858,7 +917,17 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 				i++
 				continue
 			}
-			if (c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 {
+			if c == '{' && parenDepth == 0 && bracketDepth == 0 {
+				braceDepth++
+				i++
+				continue
+			}
+			if c == '}' && braceDepth > 0 && parenDepth == 0 && bracketDepth == 0 {
+				braceDepth--
+				i++
+				continue
+			}
+			if (c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 {
 				break
 			}
 			i++
@@ -871,6 +940,9 @@ func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) 
 		}
 		if bracketDepth > 0 {
 			return nil, failToken("unterminated bracket expression")
+		}
+		if braceDepth > 0 {
+			return nil, failToken("unterminated map expression")
 		}
 		if parenDepth > 0 {
 			return nil, failToken("unterminated call")
@@ -1383,6 +1455,9 @@ func findOpeningBrace(line string) (string, bool, bool, int, error) {
 					return strings.TrimSpace(line[:i]), true, true, i, nil
 				}
 			}
+			if hasBalancedBraceOnLine(line[i:]) {
+				return "", false, false, 0, nil
+			}
 			return "", false, false, 0, errors.New("unexpected tokens after '{'")
 		}
 	}
@@ -1393,6 +1468,51 @@ func findOpeningBrace(line string) (string, bool, bool, int, error) {
 		return "", false, false, 0, errors.New("unterminated backtick string")
 	}
 	return "", false, false, 0, nil
+}
+
+func hasBalancedBraceOnLine(s string) bool {
+	depth := 0
+	inQuote := false
+	inBacktick := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case '`':
+			inBacktick = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				after := strings.TrimSpace(s[i+1:])
+				return after == "" || strings.HasPrefix(after, "#")
+			}
+		}
+	}
+	return false
 }
 
 func validPathComponent(s string) bool {

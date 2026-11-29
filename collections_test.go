@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/arran4/gogenconf"
+	"github.com/arran4/gogenconf/internal/nativeconfig"
 )
 
 func TestSchemaCollectionTypeModel(t *testing.T) {
@@ -282,5 +283,165 @@ func TestCollectionSyntaxErrors(t *testing.T) {
 				t.Fatalf("expected error containing %q, got %v", tc.errSub, err)
 			}
 		})
+	}
+}
+
+func TestParseMapTypeArbitraryKeys(t *testing.T) {
+	cases := []struct {
+		goType   string
+		wantKey  string
+		wantElem string
+		wantOK   bool
+	}{
+		{"[$]Service", "string", "Service", true},
+		{"map[string]Service", "string", "Service", true},
+		{"map[int]string", "int", "string", true},
+		{"map[CustomKey]Service", "CustomKey", "Service", true},
+		{"map[string][]string", "string", "[]string", true},
+		{"[]string", "", "", false},
+		{"string", "", "", false},
+	}
+	for _, tc := range cases {
+		k, v, ok := gogenconf.ParseMapType(tc.goType)
+		if ok != tc.wantOK || k != tc.wantKey || v != tc.wantElem {
+			t.Errorf("ParseMapType(%q) = (%q, %q, %v), want (%q, %q, %v)", tc.goType, k, v, ok, tc.wantKey, tc.wantElem, tc.wantOK)
+		}
+	}
+}
+
+func TestBlockFormAnonymousSlicesBareURLsAndKeyedMaps(t *testing.T) {
+	input := `config for go2gentoo version 1
+
+mirrors {
+    https://mirror-a.example.test/
+    ` + "`https://mirror-b.example.test/path?q=1&r=2`" + `
+    "https://mirror-c.example.test/"
+    https://mirror-d.example.test/page?q=1#frag
+}
+
+jobs {
+    {
+        command sync
+        retries 3
+    }
+    {
+        command cleanup
+        retries 1
+    }
+}
+
+rules {
+    Regex: {
+        pattern ` + "`^/api/`" + `
+    }
+    Size: {
+        minimum 10485760
+    }
+}
+
+services {
+    web {
+        enabled true
+        port 8080
+    }
+}
+
+databases {
+    MySQL:primary {
+        host db.example.com
+        port 3306
+    }
+    SQLite:cache {
+        path ` + "`./cache.db`" + `
+    }
+}
+
+empty_mirrors {}
+`
+
+	doc, err := gogenconf.ParseNamed(strings.NewReader(input), "collections.ggc")
+	if err != nil {
+		t.Fatalf("ParseNamed failed: %v", err)
+	}
+
+	mirrors := doc.Section("mirrors")
+	if mirrors == nil {
+		t.Fatal("missing mirrors section")
+	}
+	wantURLs := []string{
+		"https://mirror-a.example.test/",
+		"https://mirror-b.example.test/path?q=1&r=2",
+		"https://mirror-c.example.test/",
+		"https://mirror-d.example.test/page?q=1#frag",
+	}
+	if len(mirrors.Items) != len(wantURLs) {
+		t.Fatalf("expected %d anonymous mirror items, got %d: %#v", len(wantURLs), len(mirrors.Items), mirrors.Items)
+	}
+	for i, want := range wantURLs {
+		entry, ok := mirrors.Items[i].(gogenconf.Entry)
+		if !ok || !entry.Anonymous {
+			t.Fatalf("mirror item %d not anonymous Entry: %#v", i, mirrors.Items[i])
+		}
+		lit, ok := entry.Value.(gogenconf.Literal)
+		if !ok || lit.Value != want {
+			t.Fatalf("mirror item %d = %#v, want Literal{%q}", i, entry.Value, want)
+		}
+	}
+
+	jobs := doc.Section("jobs")
+	if jobs == nil || len(jobs.Sections) != 2 || jobs.Sections[0].Name != "" || jobs.Sections[1].Name != "" {
+		t.Fatalf("expected 2 anonymous struct blocks under jobs, got %#v", jobs)
+	}
+	if got := jobs.Sections[0].Value("command"); got.(gogenconf.Literal).Value != "sync" {
+		t.Fatalf("jobs[0].command = %#v, want sync", got)
+	}
+
+	rules := doc.Section("rules")
+	if rules == nil || len(rules.Sections) != 2 {
+		t.Fatalf("expected 2 typed anonymous interface blocks under rules, got %#v", rules)
+	}
+	if rules.Sections[0].TypeQualifier != "Regex" || rules.Sections[0].Name != "" {
+		t.Fatalf("rules[0] = %#v, want TypeQualifier=Regex, Name=\"\"", rules.Sections[0])
+	}
+	if rules.Sections[1].TypeQualifier != "Size" || rules.Sections[1].Name != "" {
+		t.Fatalf("rules[1] = %#v, want TypeQualifier=Size, Name=\"\"", rules.Sections[1])
+	}
+
+	dbs := doc.Section("databases")
+	if dbs == nil || len(dbs.Sections) != 2 {
+		t.Fatalf("expected 2 keyed database entries, got %#v", dbs)
+	}
+	if dbs.Sections[0].TypeQualifier != "MySQL" || dbs.Sections[0].Name != "primary" {
+		t.Fatalf("databases[0] = %#v, want MySQL:primary", dbs.Sections[0])
+	}
+	if dbs.Sections[1].TypeQualifier != "SQLite" || dbs.Sections[1].Name != "cache" {
+		t.Fatalf("databases[1] = %#v, want SQLite:cache", dbs.Sections[1])
+	}
+
+	emptyMirrors := doc.Section("empty_mirrors")
+	if emptyMirrors == nil || !emptyMirrors.EmptyBrace {
+		t.Fatalf("expected empty_mirrors with EmptyBrace=true")
+	}
+
+	// Deterministic format round-trip and runtime parity
+	formatted := gogenconf.Format(doc)
+	if !strings.Contains(formatted, "empty_mirrors {}\n") {
+		t.Fatalf("expected empty_mirrors {} in formatted output:\n%s", formatted)
+	}
+	rtDoc, err := nativeconfig.ParseNamed(strings.NewReader(input), "collections.ggc")
+	if err != nil {
+		t.Fatalf("nativeconfig ParseNamed failed: %v", err)
+	}
+	if nativeconfig.Format(rtDoc) != formatted {
+		t.Fatalf("runtime format mismatch:\ngot:\n%s\nwant:\n%s", nativeconfig.Format(rtDoc), formatted)
+	}
+
+	// Adjacent bare URLs on the same line must not fuse or parse silently.
+	badAdjacent := "config for app version 1\n\nmirrors {\n    https://a.example.test/ https://b.example.test/\n}\n"
+	if _, err := gogenconf.ParseNamed(strings.NewReader(badAdjacent), "bad.ggc"); err == nil {
+		t.Fatal("expected error for two adjacent bare URLs on one line")
+	}
+	if _, err := nativeconfig.ParseNamed(strings.NewReader(badAdjacent), "bad.ggc"); err == nil {
+		t.Fatal("runtime accepted two adjacent bare URLs on one line")
 	}
 }
