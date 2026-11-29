@@ -241,7 +241,7 @@ func TestTemplatesMatchCanonicalSource(t *testing.T) {
 	}
 
 	// Check canonical root files
-	rootFiles := []string{"../document.go", "../expr.go", "../format.go"}
+	rootFiles := []string{"../document.go", "../expr.go", "../format.go", "../predicate.go"}
 	for _, rfPath := range rootFiles {
 		content, err := os.ReadFile(rfPath)
 		if err != nil {

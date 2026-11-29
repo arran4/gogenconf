@@ -206,11 +206,214 @@ type Blank struct{}
 
 func (Blank) item() {}
 
-type Entry struct {
-	Key    string
-	Value  Expr
+// MutationKind indicates an explicit layer mutation modifier attached to a declaration.
+type MutationKind uint8
+
+const (
+	MutationNone          MutationKind = iota
+	MutationAdd                        // [+] insert
+	MutationReplace                    // [=] replace whole object/value
+	MutationMutate                     // [~] patch/modify fields
+	MutationDelete                     // [-] delete existing entry
+	MutationUpsertReplace              // [+=] upsert by whole replacement
+	MutationUpsertMutate               // [+~] upsert by partial modification
+	MutationReplaceAll                 // [=*] replace each selected target (0-or-more)
+	MutationMutateAll                  // [~*] modify each selected target (0-or-more)
+	MutationDeleteAll                  // [-*] delete every matching target (0-or-more)
+)
+
+func (m MutationKind) String() string {
+	switch m {
+	case MutationAdd:
+		return "[+]"
+	case MutationReplace:
+		return "[=]"
+	case MutationMutate:
+		return "[~]"
+	case MutationDelete:
+		return "[-]"
+	case MutationUpsertReplace:
+		return "[+=]"
+	case MutationUpsertMutate:
+		return "[+~]"
+	case MutationReplaceAll:
+		return "[=*]"
+	case MutationMutateAll:
+		return "[~*]"
+	case MutationDeleteAll:
+		return "[-*]"
+	default:
+		return ""
+	}
+}
+
+// IsStarred reports whether m has zero-or-more (*) cardinality.
+func (m MutationKind) IsStarred() bool {
+	return m == MutationReplaceAll || m == MutationMutateAll || m == MutationDeleteAll
+}
+
+// IsUpsert reports whether m is an upsert operator ([+=] or [+~]).
+func (m MutationKind) IsUpsert() bool {
+	return m == MutationUpsertReplace || m == MutationUpsertMutate
+}
+
+// IsDelete reports whether m is a deletion operator ([-] or [-*]).
+func (m MutationKind) IsDelete() bool {
+	return m == MutationDelete || m == MutationDeleteAll
+}
+
+// PredicateStep represents one segment in a dotted or nested query predicate path.
+type PredicateStep struct {
+	Field      string
+	Predicates []Predicate
+	Span       Span
+}
+
+// Predicate represents a typed, read-only query selector inside bracket syntax.
+type Predicate interface {
+	predicate()
+}
+
+// FieldPredicate matches a candidate whose nested path equals Value.
+type FieldPredicate struct {
+	Steps []PredicateStep
+	Value Expr
+	Span  Span
+}
+
+func (FieldPredicate) predicate() {}
+
+// SelfValuePredicate matches a scalar candidate against Value ([?=value]).
+type SelfValuePredicate struct {
+	Value Expr
+	Span  Span
+}
+
+func (SelfValuePredicate) predicate() {}
+
+// AndPredicate requires every child predicate to match.
+type AndPredicate struct {
+	Items []Predicate
+	Span  Span
+}
+
+func (AndPredicate) predicate() {}
+
+// OrPredicate requires at least one child predicate to match ([?or[?...][?...]]).
+type OrPredicate struct {
+	Items []Predicate
+	Span  Span
+}
+
+func (OrPredicate) predicate() {}
+
+// NotPredicate negates an inner predicate ([?![?...]]).
+type NotPredicate struct {
+	Inner Predicate
+	Span  Span
+}
+
+func (NotPredicate) predicate() {}
+
+// ClonePredicate returns a deep copy of p.
+func ClonePredicate(p Predicate) Predicate {
+	switch v := p.(type) {
+	case nil:
+		return nil
+	case FieldPredicate:
+		steps := make([]PredicateStep, len(v.Steps))
+		for i, st := range v.Steps {
+			st.Predicates = ClonePredicates(st.Predicates)
+			steps[i] = st
+		}
+		return FieldPredicate{Steps: steps, Value: CloneExpr(v.Value), Span: v.Span}
+	case *FieldPredicate:
+		if v == nil {
+			return nil
+		}
+		c := ClonePredicate(*v).(FieldPredicate)
+		return &c
+	case SelfValuePredicate:
+		return SelfValuePredicate{Value: CloneExpr(v.Value), Span: v.Span}
+	case *SelfValuePredicate:
+		if v == nil {
+			return nil
+		}
+		c := ClonePredicate(*v).(SelfValuePredicate)
+		return &c
+	case AndPredicate:
+		return AndPredicate{Items: ClonePredicates(v.Items), Span: v.Span}
+	case *AndPredicate:
+		if v == nil {
+			return nil
+		}
+		c := ClonePredicate(*v).(AndPredicate)
+		return &c
+	case OrPredicate:
+		return OrPredicate{Items: ClonePredicates(v.Items), Span: v.Span}
+	case *OrPredicate:
+		if v == nil {
+			return nil
+		}
+		c := ClonePredicate(*v).(OrPredicate)
+		return &c
+	case NotPredicate:
+		return NotPredicate{Inner: ClonePredicate(v.Inner), Span: v.Span}
+	case *NotPredicate:
+		if v == nil {
+			return nil
+		}
+		c := ClonePredicate(*v).(NotPredicate)
+		return &c
+	default:
+		return p
+	}
+}
+
+// ClonePredicates deep-copies a slice of predicates.
+func ClonePredicates(ps []Predicate) []Predicate {
+	if len(ps) == 0 {
+		return nil
+	}
+	out := make([]Predicate, len(ps))
+	for i, p := range ps {
+		out[i] = ClonePredicate(p)
+	}
+	return out
+}
+
+// PathSegment records one segment of a whitespace-separated declaration path.
+type PathSegment struct {
+	TypeQualifier string
+	Name          string
+	Quoted        bool
+	Predicates    []Predicate
+	Mutation      MutationKind
+	Span          Span
+}
+
+// RawToken preserves an authored token and its literal/quote metadata for
+// schema-directed path-vs-scalar splitting.
+type RawToken struct {
+	Raw    string
+	Value  string
+	Quote  QuoteStyle
+	Indent string
 	Span   Span
-	Origin Origin
+}
+
+type Entry struct {
+	Key           string
+	TypeQualifier string
+	Path          []PathSegment
+	Predicates    []Predicate
+	Mutation      MutationKind
+	Value         Expr
+	Bodyless      bool
+	Anonymous     bool
+	Tokens        []RawToken
+	Span          Span
+	Origin        Origin
 	// Defaulted is transient provenance for runtime precedence, never serialized.
 	Defaulted bool
 }
@@ -222,13 +425,102 @@ type Raw struct{ Text string }
 func (Raw) item() {}
 
 type Section struct {
-	Name   string
-	Span   Span
-	Origin Origin
-	Items  []Item
+	Name          string
+	TypeQualifier string
+	Quoted        bool
+	Predicates    []Predicate
+	Mutation      MutationKind
+	Brace         bool
+	EmptyBrace    bool
+	Span          Span
+	Origin        Origin
+	Items         []Item
+	Sections      []*Section
 }
 
 func (*Section) item() {}
+
+func (s *Section) Entries(key string) []Entry {
+	if s == nil {
+		return nil
+	}
+	var res []Entry
+	for _, item := range s.Items {
+		if e, ok := item.(Entry); ok && e.Key == key {
+			res = append(res, e)
+		}
+	}
+	return res
+}
+
+func (s *Section) SectionsNamed(name string) []*Section {
+	if s == nil {
+		return nil
+	}
+	var res []*Section
+	for _, sub := range s.Sections {
+		if sub.Name == name {
+			res = append(res, sub)
+		}
+	}
+	return res
+}
+
+func (s *Section) Section(name string) *Section {
+	if s == nil {
+		return nil
+	}
+	for _, sub := range s.Sections {
+		if sub.Name == name {
+			return sub
+		}
+	}
+	return nil
+}
+
+func (s *Section) AddSection(sub *Section) {
+	if s == nil {
+		return
+	}
+	seen := map[*Section]bool{}
+	for _, item := range s.Items {
+		if sec, ok := item.(*Section); ok {
+			seen[sec] = true
+		}
+	}
+	for _, sec := range s.Sections {
+		if !seen[sec] {
+			s.Items = append(s.Items, sec)
+		}
+	}
+	s.Sections = append(s.Sections, sub)
+	s.Items = append(s.Items, sub)
+}
+
+func (s *Section) Value(key string) Expr {
+	if s == nil {
+		return nil
+	}
+	e, _, ok := s.Entry(key)
+	if !ok {
+		return nil
+	}
+	return e.Value
+}
+
+func (s *Section) SectionPath(path ...string) *Section {
+	if s == nil || len(path) == 0 {
+		return nil
+	}
+	curr := s.Section(path[0])
+	for _, name := range path[1:] {
+		if curr == nil {
+			return nil
+		}
+		curr = curr.Section(name)
+	}
+	return curr
+}
 
 type Version struct{}
 
@@ -271,6 +563,32 @@ func (d *Document) Entry(key string) (Entry, int, bool) {
 		}
 	}
 	return Entry{}, -1, false
+}
+
+func (d *Document) Entries(key string) []Entry {
+	if d == nil {
+		return nil
+	}
+	var res []Entry
+	for _, item := range d.Items {
+		if e, ok := item.(Entry); ok && e.Key == key {
+			res = append(res, e)
+		}
+	}
+	return res
+}
+
+func (d *Document) SectionsNamed(name string) []*Section {
+	if d == nil {
+		return nil
+	}
+	var res []*Section
+	for _, s := range d.Sections {
+		if s.Name == name {
+			res = append(res, s)
+		}
+	}
+	return res
 }
 
 func (s *Section) Entry(key string) (Entry, int, bool) {
@@ -369,6 +687,51 @@ func (d *Document) CheckCompatibility(expectedIdentity string, maxVersion int) e
 	return nil
 }
 
+func (d *Document) SectionPath(path ...string) *Section {
+	if d == nil || len(path) == 0 {
+		return nil
+	}
+	curr := d.Section(path[0])
+	for _, name := range path[1:] {
+		if curr == nil {
+			return nil
+		}
+		curr = curr.Section(name)
+	}
+	return curr
+}
+
+func (d *Document) PathValue(path ...string) Expr {
+	if d == nil || len(path) == 0 {
+		return nil
+	}
+	if len(path) == 1 {
+		return d.Value("", path[0])
+	}
+	sec := d.SectionPath(path[:len(path)-1]...)
+	if sec != nil {
+		if v := sec.Value(path[len(path)-1]); v != nil {
+			return v
+		}
+	}
+	// Fallback: match flattened single-line path entries at root or matching section prefixes.
+	for _, item := range d.Items {
+		if e, ok := item.(Entry); ok && len(e.Path) == len(path) {
+			match := true
+			for i, seg := range e.Path {
+				if seg.Name != path[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return e.Value
+			}
+		}
+	}
+	return nil
+}
+
 // Clone owns all slices and expression nodes, so migrations and providers do
 // not share mutable declarations with the editing document.
 func (d *Document) Clone() *Document {
@@ -379,29 +742,81 @@ func (d *Document) Clone() *Document {
 		HeaderSpan: d.HeaderSpan,
 	}
 	sections := map[*Section]*Section{}
-	cloneItems := func(items []Item) []Item {
-		result := make([]Item, 0, len(items))
-		for _, item := range items {
-			if e, ok := item.(Entry); ok {
-				e.Value = CloneExpr(e.Value)
-				item = e
-			}
+	for _, s := range d.Sections {
+		out.Sections = append(out.Sections, cloneSectionWithMap(s, sections))
+	}
+	out.Items = cloneItemsWithMap(d.Items, sections)
+	return out
+}
+
+func cloneEntry(e Entry) Entry {
+	e.Value = CloneExpr(e.Value)
+	if len(e.Predicates) > 0 {
+		e.Predicates = ClonePredicates(e.Predicates)
+	}
+	if len(e.Path) > 0 {
+		path := make([]PathSegment, len(e.Path))
+		for i, seg := range e.Path {
+			seg.Predicates = ClonePredicates(seg.Predicates)
+			path[i] = seg
+		}
+		e.Path = path
+	}
+	if len(e.Tokens) > 0 {
+		toks := make([]RawToken, len(e.Tokens))
+		copy(toks, e.Tokens)
+		e.Tokens = toks
+	}
+	return e
+}
+
+func cloneItemsWithMap(items []Item, sections map[*Section]*Section) []Item {
+	result := make([]Item, 0, len(items))
+	for _, item := range items {
+		switch v := item.(type) {
+		case Entry:
+			result = append(result, cloneEntry(v))
+		case *Section:
+			result = append(result, cloneSectionWithMap(v, sections))
+		default:
 			result = append(result, item)
 		}
-		return result
 	}
-	for _, s := range d.Sections {
-		c := &Section{Name: s.Name, Span: s.Span, Origin: s.Origin, Items: cloneItems(s.Items)}
-		sections[s] = c
-		out.Sections = append(out.Sections, c)
+	return result
+}
+
+func cloneSectionWithMap(s *Section, sections map[*Section]*Section) *Section {
+	if s == nil {
+		return nil
 	}
-	out.Items = cloneItems(d.Items)
-	for i, item := range out.Items {
-		if s, ok := item.(*Section); ok {
-			out.Items[i] = sections[s]
-		}
+	if c, ok := sections[s]; ok {
+		return c
 	}
-	return out
+	c := &Section{
+		Name:          s.Name,
+		TypeQualifier: s.TypeQualifier,
+		Quoted:        s.Quoted,
+		Predicates:    ClonePredicates(s.Predicates),
+		Mutation:      s.Mutation,
+		Brace:         s.Brace,
+		EmptyBrace:    s.EmptyBrace,
+		Span:          s.Span,
+		Origin:        s.Origin,
+	}
+	sections[s] = c
+	c.Items = cloneItemsWithMap(s.Items, sections)
+	for _, sub := range s.Sections {
+		c.Sections = append(c.Sections, cloneSectionWithMap(sub, sections))
+	}
+	return c
+}
+
+// Clone returns a deep copy of the section.
+func (s *Section) Clone() *Section {
+	if s == nil {
+		return nil
+	}
+	return cloneSectionWithMap(s, map[*Section]*Section{})
 }
 
 func (s *Section) Set(key string, value Expr) {

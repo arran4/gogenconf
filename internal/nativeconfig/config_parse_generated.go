@@ -24,7 +24,19 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 	d := &Document{}
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 4096), 1024*1024)
-	var section *Section
+	var sectionStack []*Section
+	currentSection := func() *Section {
+		if len(sectionStack) == 0 {
+			return nil
+		}
+		return sectionStack[len(sectionStack)-1]
+	}
+	type blockFrame struct {
+		isBrace bool
+		count   int
+		span    Span
+	}
+	var blockStack []blockFrame
 	// Version metadata may appear after comments. Keep ambiguous spellings
 	// privately until the whole document's ownership convention is known.
 	var legacyComments []struct {
@@ -51,8 +63,8 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 		rawLine := scan.Text()
 		line := strings.TrimSpace(rawLine)
 		items := &d.Items
-		if section != nil {
-			items = &section.Items
+		if sec := currentSection(); sec != nil {
+			items = &sec.Items
 		}
 		if line == "" {
 			*items = append(*items, Blank{})
@@ -77,34 +89,10 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 			lineOffset += len(rawLine) + 1
 			continue
 		}
-		key, tail, _ := strings.Cut(line, " ")
-		// Tabs are separators too.
-		for i, c := range line {
-			if c == ' ' || c == '\t' {
-				key = line[:i]
-				tail = strings.TrimSpace(line[i:])
-				break
-			}
-		}
-		keyCol := lineCol
+
+		// 1. Multiline backtick raw literal
 		if unclosed, openCol := findUnclosedBacktick(rawLine); unclosed {
 			beforeOpen := strings.TrimSpace(rawLine[:openCol])
-			bKey, bTail, hasSep := cutFirstSpaceOrTab(beforeOpen)
-			if bKey == "" || !identifier(bKey) || bKey == "config" || bKey == "config_version" || bKey == "section" || bKey == "end" {
-				return fail(openCol+1, "unexpected multiline backtick literal")
-			}
-			if !d.HasVersion || d.Version == 0 {
-				if section != nil {
-					if _, _, ok := section.Entry(bKey); ok {
-						return fail(lineCol, "duplicate field")
-					}
-				} else if _, _, ok := d.Entry(bKey); ok {
-					return fail(lineCol, "duplicate field")
-				}
-			}
-			if hasSep && strings.TrimSpace(bTail) != "" {
-				return fail(openCol+1, "multiline backtick literal must be the entire field value")
-			}
 			litSpan := Span{
 				Source: sourceName,
 				Line:   lineNo,
@@ -118,22 +106,232 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 				Offset: lineOffset + lineCol - 1,
 			}
 			afterOpen := strings.ReplaceAll(rawLine[openCol+1:], "\r", "")
+			if beforeOpen == "" {
+				sec := currentSection()
+				if sec == nil || !sec.Brace {
+					return fail(openCol+1, "unexpected anonymous multiline backtick literal outside block")
+				}
+				lit, nextOffset, err := parseMultilineBacktick(scan, sourceName, afterOpen, litSpan, &lineNo, lineOffset+len(rawLine)+1)
+				if err != nil {
+					return nil, err
+				}
+				*items = append(*items, Entry{
+					Anonymous: true,
+					Value:     lit,
+					Span:      litSpan,
+					Origin:    OriginAuthored,
+				})
+				lineOffset = nextOffset
+				continue
+			}
+			toks, err := scanLineTokens(beforeOpen, sourceName, lineNo, lineCol, lineOffset+lead)
+			if err != nil {
+				return fail(lineCol, err.Error())
+			}
+			if len(toks) == 0 {
+				return fail(openCol+1, "unexpected multiline backtick literal")
+			}
+			firstName := toks[0].Raw
+			if firstName == "config" || firstName == "config_version" || firstName == "section" || firstName == "end" {
+				return fail(openCol+1, "unexpected multiline backtick literal")
+			}
+			segs, err := parsePathTokenList(toks)
+			if err != nil {
+				return fail(toks[0].Span.Column, err.Error())
+			}
+			for k := 0; k < len(segs)-1; k++ {
+				if segs[k].Mutation != MutationNone {
+					return fail(segs[k].Span.Column, fmt.Sprintf("mutation operator %s is only allowed on the terminal path segment", segs[k].Mutation))
+				}
+				if len(segs[k].Predicates) > 0 {
+					return fail(segs[k].Span.Column, "query predicates are only allowed on the terminal path segment")
+				}
+				if segs[k].Name == "" {
+					return fail(segs[k].Span.Column, "type qualifier without target name cannot be followed by path segments")
+				}
+			}
+			leaf := segs[len(segs)-1]
+			if leaf.Name == "" {
+				return fail(leaf.Span.Column, "missing target field name before value")
+			}
+			if len(leaf.Predicates) > 0 && leaf.Mutation == MutationNone {
+				return fail(leaf.Span.Column, "query-only statement is undefined; specify an explicit mutation operator")
+			}
+			if leaf.Mutation.IsDelete() {
+				return fail(leaf.Span.Column, fmt.Sprintf("delete operator %s does not accept a payload value", leaf.Mutation))
+			}
+			if !d.HasVersion || d.Version == 0 {
+				if len(segs) == 1 {
+					if sec := currentSection(); sec != nil {
+						if _, _, ok := sec.Entry(leaf.Name); ok {
+							return fail(lineCol, "duplicate field")
+						}
+					} else if _, _, ok := d.Entry(leaf.Name); ok {
+						return fail(lineCol, "duplicate field")
+					}
+				}
+			}
 			lit, nextOffset, err := parseMultilineBacktick(scan, sourceName, afterOpen, litSpan, &lineNo, lineOffset+len(rawLine)+1)
 			if err != nil {
 				return nil, err
 			}
+			var entryPath []PathSegment
+			if len(segs) > 1 || len(leaf.Predicates) > 0 || leaf.Mutation != MutationNone || leaf.TypeQualifier != "" || leaf.Quoted {
+				entryPath = segs
+			}
 			*items = append(*items, Entry{
-				Key:    bKey,
-				Value:  lit,
-				Span:   entrySpan,
-				Origin: OriginAuthored,
+				Key:           leaf.Name,
+				TypeQualifier: leaf.TypeQualifier,
+				Path:          entryPath,
+				Predicates:    leaf.Predicates,
+				Mutation:      leaf.Mutation,
+				Value:         lit,
+				Tokens:        toks,
+				Span:          entrySpan,
+				Origin:        OriginAuthored,
 			})
 			lineOffset = nextOffset
 			continue
 		}
+
+		// 2. Closing brace '}'
+		if strings.HasPrefix(line, "}") {
+			rem := strings.TrimSpace(line[1:])
+			if rem != "" && !strings.HasPrefix(rem, "#") {
+				return fail(lineCol+1, "unexpected token after '}'")
+			}
+			if len(blockStack) == 0 {
+				return fail(lineCol, "unexpected '}'")
+			}
+			top := blockStack[len(blockStack)-1]
+			if !top.isBrace {
+				return fail(lineCol, "unexpected '}', expected 'end'")
+			}
+			blockStack = blockStack[:len(blockStack)-1]
+			if top.count > len(sectionStack) {
+				return fail(lineCol, "internal parser error: invalid section stack depth")
+			}
+			sectionStack = sectionStack[:len(sectionStack)-top.count]
+			lineOffset += len(rawLine) + 1
+			continue
+		}
+
+		// 3. Opening brace '{' (named objects, anonymous objects, and whitespace-separated paths)
+		beforeBrace, hasBrace, emptyBrace, braceColOffset, err := findOpeningBrace(line)
+		if err != nil {
+			return fail(lineCol, err.Error())
+		}
+		if hasBrace {
+			toks, err := scanLineTokens(beforeBrace, sourceName, lineNo, lineCol, lineOffset+lead)
+			if err != nil {
+				return fail(lineCol, err.Error())
+			}
+			var segs []PathSegment
+			if len(toks) == 0 {
+				segs = []PathSegment{
+					{
+						Name: "",
+						Span: Span{
+							Source: sourceName,
+							Line:   lineNo,
+							Column: lineCol + braceColOffset,
+							Offset: lineOffset + lead + braceColOffset,
+						},
+					},
+				}
+			} else {
+				segs, err = parsePathTokenList(toks)
+				if err != nil {
+					return fail(lineCol, err.Error())
+				}
+				for k := 0; k < len(segs)-1; k++ {
+					if segs[k].Mutation != MutationNone {
+						return fail(segs[k].Span.Column, fmt.Sprintf("mutation operator %s is only allowed on the terminal path segment", segs[k].Mutation))
+					}
+					if len(segs[k].Predicates) > 0 {
+						return fail(segs[k].Span.Column, "query predicates are only allowed on the terminal path segment")
+					}
+					if segs[k].Name == "" {
+						return fail(segs[k].Span.Column, "type qualifier without target name cannot be followed by path segments")
+					}
+				}
+				leaf := segs[len(segs)-1]
+				if len(leaf.Predicates) > 0 && leaf.Mutation == MutationNone {
+					return fail(leaf.Span.Column, "query-only payload block is undefined; specify an explicit mutation operator")
+				}
+				if leaf.Mutation.IsDelete() {
+					return fail(leaf.Span.Column, fmt.Sprintf("delete operator %s does not accept a payload block", leaf.Mutation))
+				}
+			}
+
+			span := Span{
+				Source: sourceName,
+				Line:   lineNo,
+				Column: lineCol,
+				Offset: lineOffset + lead,
+			}
+			blockStack = append(blockStack, blockFrame{
+				isBrace: true,
+				count:   len(segs),
+				span:    span,
+			})
+			for k, seg := range segs {
+				curr := currentSection()
+				var nextSec *Section
+				// Re-use plain intermediate section if already present in current container
+				if k < len(segs)-1 && seg.TypeQualifier == "" && len(seg.Predicates) == 0 && seg.Mutation == MutationNone {
+					if curr != nil {
+						nextSec = curr.Section(seg.Name)
+					} else {
+						nextSec = d.Section(seg.Name)
+					}
+					if nextSec != nil && (nextSec.TypeQualifier != "" || len(nextSec.Predicates) > 0 || nextSec.Mutation != MutationNone) {
+						nextSec = nil
+					}
+				}
+				if nextSec == nil {
+					if (!d.HasVersion || d.Version == 0) && seg.Name != "" {
+						if curr != nil && curr.Section(seg.Name) != nil {
+							return fail(seg.Span.Column, fmt.Sprintf("duplicate section %q", seg.Name))
+						}
+						if curr == nil && d.Section(seg.Name) != nil {
+							return fail(seg.Span.Column, fmt.Sprintf("duplicate section %q", seg.Name))
+						}
+					}
+					leafEmpty := emptyBrace && k == len(segs)-1
+					nextSec = &Section{
+						Name:          seg.Name,
+						TypeQualifier: seg.TypeQualifier,
+						Quoted:        seg.Quoted,
+						Predicates:    seg.Predicates,
+						Mutation:      seg.Mutation,
+						Brace:         true,
+						EmptyBrace:    leafEmpty,
+						Span:          seg.Span,
+						Origin:        OriginAuthored,
+					}
+					if curr != nil {
+						curr.AddSection(nextSec)
+					} else {
+						d.AddSection(nextSec)
+					}
+				}
+				sectionStack = append(sectionStack, nextSec)
+			}
+			if emptyBrace {
+				blockStack = blockStack[:len(blockStack)-1]
+				sectionStack = sectionStack[:len(sectionStack)-len(segs)]
+			}
+			lineOffset += len(rawLine) + 1
+			continue
+		}
+
+		// 4. Legacy keywords & single-line statements
+		key, tail := splitFirstToken(line)
+		keyCol := lineCol
 		switch key {
 		case "config":
-			if section != nil || d.HasVersion {
+			if currentSection() != nil || d.HasVersion {
 				return fail(keyCol, "config header must occur once at root")
 			}
 			fields := strings.Fields(tail)
@@ -155,7 +353,7 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 				Source: sourceName,
 				Line:   lineNo,
 				Column: keyCol,
-				Offset: lineOffset + keyCol - 1,
+				Offset: lineOffset + lead,
 			}
 			d.HeaderSpan = headerSpan
 			d.Items = append(d.Items, Header{
@@ -164,7 +362,7 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 				Span:     headerSpan,
 			})
 		case "config_version":
-			if section != nil || d.HasVersion {
+			if currentSection() != nil || d.HasVersion {
 				return fail(keyCol, "config_version must occur once at root")
 			}
 			v, err := strconv.Atoi(tail)
@@ -177,88 +375,126 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 				Source: sourceName,
 				Line:   lineNo,
 				Column: keyCol,
-				Offset: lineOffset + keyCol - 1,
+				Offset: lineOffset + lead,
 			}
 			d.HeaderSpan = headerSpan
 			d.Items = append(d.Items, Version{})
 		case "section":
-			if section != nil || tail == "" {
-				return fail(keyCol, "expected a named, non-nested section")
+			if tail == "" {
+				return fail(keyCol, "expected a named section")
 			}
-			if (!d.HasVersion || d.Version == 0) && d.Section(tail) != nil {
-				return fail(keyCol, "duplicate section")
+			if strings.HasPrefix(tail, "[") {
+				return fail(keyCol, "mutation operators attach to the terminal target, not as a prefix")
 			}
-			section = &Section{
-				Name: tail,
-				Span: Span{
-					Source: sourceName,
-					Line:   lineNo,
-					Column: keyCol,
-					Offset: lineOffset + keyCol - 1,
-				},
-				Origin: OriginAuthored,
-			}
-			d.AddSection(section)
-		case "end":
-			if section == nil || tail != "" {
-				return fail(keyCol, "unexpected end")
-			}
-			section = nil
-		default:
-			if !identifier(key) {
-				return fail(keyCol, "invalid field name")
-			}
-			if !d.HasVersion || d.Version == 0 {
-				if section != nil {
-					if _, _, ok := section.Entry(key); ok {
-						return fail(keyCol, "duplicate field")
-					}
-				} else {
-					if _, _, ok := d.Entry(key); ok {
-						return fail(keyCol, "duplicate field")
-					}
-				}
-			}
-			tailCol := keyCol + len(key)
-			if tail != "" {
-				tailIdx := strings.Index(rawLine[keyCol+len(key)-1:], tail)
-				if tailIdx >= 0 {
-					tailCol = keyCol + len(key) + tailIdx
-				}
-			}
-			e, err := ParseExprWithSpan(tail, Span{
+			seg, err := parseSegmentFromRaw(tail, Span{
 				Source: sourceName,
 				Line:   lineNo,
-				Column: tailCol,
-				Offset: lineOffset + tailCol - 1,
+				Column: keyCol + len("section "),
+				Offset: lineOffset + lead + len("section "),
 			})
 			if err != nil {
-				return fail(tailCol, "invalid expression: "+err.Error())
+				// Preserve legacy repeated-section syntax `section worker worker-1`
+				if strings.Contains(tail, " ") || strings.Contains(tail, "\t") {
+					if strings.Contains(tail, "[") || strings.Contains(tail, ">") || strings.Contains(tail, "?") {
+						return fail(keyCol, err.Error())
+					}
+					seg = PathSegment{Name: tail}
+				} else {
+					return fail(keyCol, err.Error())
+				}
 			}
-			// A legacy value-less entry is retained but is not an override.
-			// Explicit empty strings use "".
-			if tail == "" {
-				e = nil
+			if len(seg.Predicates) > 0 && seg.Mutation == MutationNone {
+				return fail(keyCol, "query-only payload block is undefined; specify an explicit mutation operator")
 			}
-			*items = append(*items, Entry{
-				Key:   key,
-				Value: e,
+			if !d.HasVersion || d.Version == 0 {
+				curr := currentSection()
+				if curr != nil {
+					if curr.Section(seg.Name) != nil {
+						return fail(keyCol, fmt.Sprintf("duplicate section %q", seg.Name))
+					}
+				} else {
+					if d.Section(seg.Name) != nil {
+						return fail(keyCol, fmt.Sprintf("duplicate section %q", seg.Name))
+					}
+				}
+			}
+			newSec := &Section{
+				Name:          seg.Name,
+				TypeQualifier: seg.TypeQualifier,
+				Quoted:        seg.Quoted,
+				Predicates:    seg.Predicates,
+				Mutation:      seg.Mutation,
+				Brace:         false,
 				Span: Span{
 					Source: sourceName,
 					Line:   lineNo,
 					Column: keyCol,
-					Offset: lineOffset + keyCol - 1,
+					Offset: lineOffset + lead,
 				},
 				Origin: OriginAuthored,
+			}
+			curr := currentSection()
+			if curr != nil {
+				curr.AddSection(newSec)
+			} else {
+				d.AddSection(newSec)
+			}
+			sectionStack = append(sectionStack, newSec)
+			blockStack = append(blockStack, blockFrame{
+				isBrace: false,
+				count:   1,
+				span: Span{
+					Source: sourceName,
+					Line:   lineNo,
+					Column: keyCol,
+					Offset: lineOffset + lead,
+				},
 			})
+		case "end":
+			if tail != "" {
+				return fail(keyCol, "unexpected tokens after end")
+			}
+			if len(blockStack) == 0 {
+				return fail(keyCol, "unexpected end")
+			}
+			top := blockStack[len(blockStack)-1]
+			if top.isBrace {
+				return fail(lineCol, "unexpected 'end', expected '}'")
+			}
+			blockStack = blockStack[:len(blockStack)-1]
+			sectionStack = sectionStack[:len(sectionStack)-1]
+		default:
+			toks, err := scanLineTokens(line, sourceName, lineNo, lineCol, lineOffset+lead)
+			if err != nil {
+				if cfgErr, ok := err.(*ConfigError); ok {
+					return nil, cfgErr
+				}
+				return fail(lineCol, err.Error())
+			}
+			if len(toks) == 0 {
+				lineOffset += len(rawLine) + 1
+				continue
+			}
+			entry, err := parseStatementTokens(toks, d, currentSection())
+			if err != nil {
+				if cfgErr, ok := err.(*ConfigError); ok {
+					return nil, cfgErr
+				}
+				return fail(toks[0].Span.Column, err.Error())
+			}
+			*items = append(*items, entry)
 		}
 		lineOffset += len(rawLine) + 1
 	}
 	if err := scan.Err(); err != nil {
 		return nil, err
 	}
-	if section != nil {
-		return fail(1, "unterminated section")
+	if len(blockStack) > 0 {
+		top := blockStack[len(blockStack)-1]
+		if top.isBrace {
+			return fail(top.span.Column, "unterminated block, missing '}'")
+		}
+		return fail(top.span.Column, "unterminated section, missing 'end'")
 	}
 	if !d.HasVersion || d.Version == 0 {
 		for _, c := range legacyComments {
@@ -268,13 +504,784 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 	return d, nil
 }
 
-func cutFirstSpaceOrTab(s string) (string, string, bool) {
-	for i, c := range s {
+func splitFirstToken(line string) (string, string) {
+	for i, c := range line {
 		if c == ' ' || c == '\t' {
-			return s[:i], strings.TrimSpace(s[i:]), true
+			return line[:i], strings.TrimSpace(line[i:])
 		}
 	}
-	return s, "", false
+	return line, ""
+}
+
+func parseStatementTokens(toks []RawToken, d *Document, currSec *Section) (Entry, error) {
+	failAt := func(sp Span, msg string) (Entry, error) {
+		return Entry{}, &ConfigError{Stage: StageParse, Source: sp, Err: errors.New(msg)}
+	}
+	for _, tok := range toks {
+		if tok.Quote == QuoteAuto && (tok.Raw == ">" || strings.HasPrefix(tok.Raw, ">") || strings.HasSuffix(tok.Raw, ">")) && !strings.HasPrefix(tok.Raw, "[") {
+			return failAt(tok.Span, "CSS '>' child-path operator is not supported")
+		}
+		if tok.Quote == QuoteAuto && strings.HasPrefix(tok.Raw, "?[") {
+			return failAt(tok.Span, "'?' query marker must appear inside brackets '[?...]'")
+		}
+	}
+	if strings.HasPrefix(toks[0].Raw, "[") {
+		return failAt(toks[0].Span, "mutation operators attach to the terminal target, not as a prefix")
+	}
+	bracketIdx := -1
+	for i, tok := range toks {
+		if tok.Quote == QuoteAuto && hasBracketSuffixCandidate(tok.Raw) {
+			bracketIdx = i
+		}
+	}
+	if bracketIdx >= 0 {
+		segs, err := parsePathTokenList(toks[:bracketIdx+1])
+		if err != nil {
+			return failAt(toks[0].Span, err.Error())
+		}
+		for k := 0; k < len(segs)-1; k++ {
+			if segs[k].Mutation != MutationNone {
+				return failAt(segs[k].Span, fmt.Sprintf("mutation operator %s is only allowed on the terminal path segment", segs[k].Mutation))
+			}
+			if len(segs[k].Predicates) > 0 {
+				return failAt(segs[k].Span, "query predicates are only allowed on the terminal path segment")
+			}
+			if segs[k].Name == "" {
+				return failAt(segs[k].Span, "type qualifier without target name cannot be followed by path segments")
+			}
+		}
+		leaf := segs[len(segs)-1]
+		if leaf.Name == "" {
+			return failAt(leaf.Span, "missing target field name before bracket operator")
+		}
+		if len(leaf.Predicates) > 0 && leaf.Mutation == MutationNone {
+			return failAt(leaf.Span, "query-only statement is undefined; specify an explicit mutation operator")
+		}
+		valToks := toks[bracketIdx+1:]
+		if len(valToks) > 0 && strings.HasPrefix(valToks[0].Raw, "[") {
+			return failAt(valToks[0].Span, "operation-before-query or separated bracket operators are not supported")
+		}
+		if leaf.Mutation.IsDelete() {
+			if len(valToks) > 0 {
+				return failAt(valToks[0].Span, fmt.Sprintf("delete operator %s does not accept a payload value", leaf.Mutation))
+			}
+			return Entry{
+				Key:           leaf.Name,
+				TypeQualifier: leaf.TypeQualifier,
+				Path:          segs,
+				Predicates:    leaf.Predicates,
+				Mutation:      leaf.Mutation,
+				Bodyless:      true,
+				Tokens:        toks,
+				Span:          toks[0].Span,
+				Origin:        OriginAuthored,
+			}, nil
+		}
+		if len(valToks) == 0 {
+			return failAt(leaf.Span, fmt.Sprintf("mutation operator %s requires a value or '{ ... }' block", leaf.Mutation))
+		}
+		if len(valToks) > 1 {
+			return failAt(valToks[0].Span, fmt.Sprintf("mutation operator %s is only allowed on the terminal target", leaf.Mutation))
+		}
+		val, err := parseTokenExpr(valToks[0])
+		if err != nil {
+			return failAt(valToks[0].Span, "invalid expression: "+err.Error())
+		}
+		return Entry{
+			Key:           leaf.Name,
+			TypeQualifier: leaf.TypeQualifier,
+			Path:          segs,
+			Predicates:    leaf.Predicates,
+			Mutation:      leaf.Mutation,
+			Value:         val,
+			Tokens:        toks,
+			Span:          toks[0].Span,
+			Origin:        OriginAuthored,
+		}, nil
+	}
+	if len(toks) == 1 {
+		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
+		if err != nil {
+			return failAt(toks[0].Span, err.Error())
+		}
+		if !identifier(seg0.Name) {
+			return failAt(toks[0].Span, "invalid field name")
+		}
+		if !d.HasVersion || d.Version == 0 {
+			if currSec != nil {
+				if _, _, ok := currSec.Entry(seg0.Name); ok {
+					return failAt(toks[0].Span, "duplicate field")
+				}
+			} else if _, _, ok := d.Entry(seg0.Name); ok {
+				return failAt(toks[0].Span, "duplicate field")
+			}
+		}
+		return Entry{
+			Key:           seg0.Name,
+			TypeQualifier: seg0.TypeQualifier,
+			Tokens:        toks,
+			Span:          toks[0].Span,
+			Origin:        OriginAuthored,
+		}, nil
+	}
+	if len(toks) == 2 {
+		seg0, err := parseSegmentFromRaw(toks[0].Raw, toks[0].Span)
+		if err != nil {
+			return failAt(toks[0].Span, err.Error())
+		}
+		if !identifier(seg0.Name) {
+			return failAt(toks[0].Span, "invalid field name")
+		}
+		if !d.HasVersion || d.Version == 0 {
+			if currSec != nil {
+				if _, _, ok := currSec.Entry(seg0.Name); ok {
+					return failAt(toks[0].Span, "duplicate field")
+				}
+			} else if _, _, ok := d.Entry(seg0.Name); ok {
+				return failAt(toks[0].Span, "duplicate field")
+			}
+		}
+		val, err := parseTokenExpr(toks[1])
+		if err != nil {
+			return failAt(toks[1].Span, "invalid expression: "+err.Error())
+		}
+		var entryPath []PathSegment
+		if seg0.TypeQualifier != "" || seg0.Quoted {
+			entryPath = []PathSegment{seg0}
+		}
+		return Entry{
+			Key:           seg0.Name,
+			TypeQualifier: seg0.TypeQualifier,
+			Path:          entryPath,
+			Value:         val,
+			Tokens:        toks,
+			Span:          toks[0].Span,
+			Origin:        OriginAuthored,
+		}, nil
+	}
+	segs, err := parsePathTokenList(toks[:len(toks)-1])
+	if err != nil {
+		return failAt(toks[0].Span, err.Error())
+	}
+	for k := 0; k < len(segs)-1; k++ {
+		if segs[k].Name == "" {
+			return failAt(segs[k].Span, "type qualifier without target name cannot be followed by path segments")
+		}
+	}
+	leaf := segs[len(segs)-1]
+	if leaf.Name == "" {
+		return failAt(leaf.Span, "missing target field name before value")
+	}
+	val, err := parseTokenExpr(toks[len(toks)-1])
+	if err != nil {
+		return failAt(toks[len(toks)-1].Span, "invalid expression: "+err.Error())
+	}
+	return Entry{
+		Key:           leaf.Name,
+		TypeQualifier: leaf.TypeQualifier,
+		Path:          segs,
+		Value:         val,
+		Tokens:        toks,
+		Span:          toks[0].Span,
+		Origin:        OriginAuthored,
+	}, nil
+}
+
+func hasBracketSuffixCandidate(raw string) bool {
+	if raw == "" || raw[0] == '`' {
+		return false
+	}
+	inDouble := false
+	parenDepth := 0
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if inDouble {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '[':
+			if parenDepth == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseTokenExpr(tok RawToken) (Expr, error) {
+	if tok.Quote == QuoteBacktick {
+		return Literal{
+			Value:  tok.Value,
+			Quote:  QuoteBacktick,
+			Span:   tok.Span,
+			Origin: OriginAuthored,
+		}, nil
+	}
+	return ParseExprWithSpan(tok.Raw, tok.Span)
+}
+
+func scanLineTokens(line, sourceName string, lineNo, startCol, startOffset int) ([]RawToken, error) {
+	var toks []RawToken
+	i := 0
+	n := len(line)
+	for i < n {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			break
+		}
+		tokStart := i
+		sp := Span{
+			Source: sourceName,
+			Line:   lineNo,
+			Column: startCol + tokStart,
+			Offset: startOffset + tokStart,
+		}
+		failToken := func(msg string) error {
+			if len(toks) > 0 {
+				return &ConfigError{
+					Stage:  StageParse,
+					Source: sp,
+					Err:    fmt.Errorf("invalid expression: %s", msg),
+				}
+			}
+			return errors.New(msg)
+		}
+		if line[i] == '`' {
+			end := strings.IndexByte(line[i+1:], '`')
+			if end < 0 {
+				return nil, failToken("unterminated backtick string")
+			}
+			raw := line[i : i+1+end+1]
+			val := strings.ReplaceAll(line[i+1:i+1+end], "\r", "")
+			i += 1 + end + 1
+			if i < n && line[i] != ' ' && line[i] != '\t' {
+				return nil, failToken(fmt.Sprintf("unexpected character %q after raw string", line[i]))
+			}
+			toks = append(toks, RawToken{
+				Raw:   raw,
+				Value: val,
+				Quote: QuoteBacktick,
+				Span:  sp,
+			})
+			continue
+		}
+		inDouble := false
+		inBacktick := false
+		parenDepth := 0
+		bracketDepth := 0
+		quoteStyle := QuoteAuto
+		if line[i] == '"' {
+			quoteStyle = QuoteDouble
+		}
+		for i < n {
+			c := line[i]
+			if inDouble {
+				if c == '\\' {
+					if i+1 >= n {
+						return nil, failToken("unterminated quote")
+					}
+					i += 2
+					continue
+				}
+				if c == '"' {
+					inDouble = false
+					i++
+					// Allow immediate [...] suffix after quoted path segment like "a b"[~]
+					if i < n && line[i] == '[' {
+						quoteStyle = QuoteAuto
+						continue
+					}
+					if parenDepth == 0 && bracketDepth == 0 {
+						break
+					}
+					continue
+				}
+				i++
+				continue
+			}
+			if inBacktick {
+				if c == '`' {
+					inBacktick = false
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = true
+				i++
+				continue
+			}
+			if c == '`' {
+				inBacktick = true
+				i++
+				continue
+			}
+			if c == '(' {
+				parenDepth++
+				i++
+				continue
+			}
+			if c == ')' {
+				if parenDepth > 0 {
+					parenDepth--
+				}
+				i++
+				continue
+			}
+			if c == '[' && parenDepth == 0 {
+				bracketDepth++
+				i++
+				continue
+			}
+			if c == ']' && bracketDepth > 0 && parenDepth == 0 {
+				bracketDepth--
+				i++
+				continue
+			}
+			if (c == ' ' || c == '\t') && parenDepth == 0 && bracketDepth == 0 {
+				break
+			}
+			i++
+		}
+		if inDouble {
+			return nil, failToken("unterminated quote")
+		}
+		if inBacktick {
+			return nil, failToken("unterminated backtick string")
+		}
+		if bracketDepth > 0 {
+			return nil, failToken("unterminated bracket expression")
+		}
+		if parenDepth > 0 {
+			return nil, failToken("unterminated call")
+		}
+		raw := line[tokStart:i]
+		val := raw
+		if quoteStyle == QuoteDouble {
+			unq, err := strconv.Unquote(raw)
+			if err != nil {
+				return nil, fmt.Errorf("invalid quoted token %s: %w", raw, err)
+			}
+			val = unq
+		}
+		toks = append(toks, RawToken{
+			Raw:   raw,
+			Value: val,
+			Quote: quoteStyle,
+			Span:  sp,
+		})
+	}
+	return toks, nil
+}
+
+func parsePathTokenList(toks []RawToken) ([]PathSegment, error) {
+	segs := make([]PathSegment, 0, len(toks))
+	for _, tok := range toks {
+		seg, err := parseSegmentFromRaw(tok.Raw, tok.Span)
+		if err != nil {
+			return nil, err
+		}
+		segs = append(segs, seg)
+	}
+	return segs, nil
+}
+
+func parseSegmentFromRaw(raw string, sp Span) (PathSegment, error) {
+	if raw == ">" || strings.Contains(raw, ">") && !strings.HasPrefix(raw, "\"") && !strings.HasPrefix(raw, "[") {
+		if !strings.Contains(raw, "[") {
+			return PathSegment{}, errors.New("CSS '>' child-path operator is not supported")
+		}
+	}
+	if strings.HasPrefix(raw, "?[") || raw == "?" {
+		return PathSegment{}, errors.New("'?' query marker must appear inside brackets '[?...]'")
+	}
+	if strings.HasPrefix(raw, "[") {
+		return PathSegment{}, errors.New("mutation operators attach to the terminal target, not as a prefix")
+	}
+
+	rest := raw
+	typeQual := ""
+	if rest != "" && rest[0] != '"' {
+		if colon := strings.IndexByte(rest, ':'); colon > 0 && !strings.HasPrefix(rest[colon:], "://") {
+			bracketBefore := strings.IndexByte(rest[:colon], '[')
+			if bracketBefore < 0 {
+				if !identifier(rest[:colon]) {
+					return PathSegment{}, fmt.Errorf("invalid type qualifier %q", rest[:colon])
+				}
+				typeQual = rest[:colon]
+				rest = rest[colon+1:]
+			}
+		}
+	}
+
+	var name string
+	var quoted bool
+	var suffix string
+	if rest == "" {
+		if typeQual == "" {
+			return PathSegment{}, errors.New("empty path component")
+		}
+		return PathSegment{
+			TypeQualifier: typeQual,
+			Span:          sp,
+		}, nil
+	}
+
+	if rest[0] == '"' {
+		end := 1
+		escaped := false
+		closed := false
+		for end < len(rest) {
+			if escaped {
+				escaped = false
+				end++
+				continue
+			}
+			if rest[end] == '\\' {
+				escaped = true
+				end++
+				continue
+			}
+			if rest[end] == '"' {
+				closed = true
+				end++
+				break
+			}
+			end++
+		}
+		if !closed {
+			return PathSegment{}, fmt.Errorf("unterminated quoted path component at column %d", sp.Column)
+		}
+		unq, err := strconv.Unquote(rest[:end])
+		if err != nil {
+			return PathSegment{}, fmt.Errorf("invalid quoted path component at column %d: %w", sp.Column, err)
+		}
+		name = unq
+		quoted = true
+		suffix = rest[end:]
+	} else {
+		brIdx := strings.IndexByte(rest, '[')
+		if brIdx >= 0 {
+			name = rest[:brIdx]
+			suffix = rest[brIdx:]
+		} else {
+			name = rest
+		}
+		if name == "" {
+			return PathSegment{}, fmt.Errorf("missing target name in %q at column %d", raw, sp.Column)
+		}
+		if !validPathComponent(name) {
+			return PathSegment{}, fmt.Errorf("invalid path component %q at column %d", name, sp.Column)
+		}
+	}
+
+	var preds []Predicate
+	var mut MutationKind
+	if suffix != "" {
+		if suffix[0] != '[' {
+			return PathSegment{}, fmt.Errorf("unexpected suffix %q in path component %q", suffix, raw)
+		}
+		var consumed int
+		var err error
+		preds, mut, consumed, err = parseBracketSuffix(suffix, advanceSpan(sp, len(raw)-len(suffix)))
+		if err != nil {
+			return PathSegment{}, err
+		}
+		if consumed != len(suffix) {
+			return PathSegment{}, fmt.Errorf("unexpected trailing characters %q in path component %q", suffix[consumed:], raw)
+		}
+	}
+	return PathSegment{
+		TypeQualifier: typeQual,
+		Name:          name,
+		Quoted:        quoted,
+		Predicates:    preds,
+		Mutation:      mut,
+		Span:          sp,
+	}, nil
+}
+
+func parseBracketSuffix(s string, baseSpan Span) ([]Predicate, MutationKind, int, error) {
+	var preds []Predicate
+	mut := MutationNone
+	pos := 0
+	for pos < len(s) && s[pos] == '[' {
+		end, err := findMatchingBracket(s, pos)
+		if err != nil {
+			return nil, MutationNone, 0, err
+		}
+		inner := s[pos+1 : end]
+		if mut != MutationNone {
+			if strings.HasPrefix(inner, "?") {
+				return nil, MutationNone, 0, fmt.Errorf("query predicate cannot follow mutation operator %s", mut)
+			}
+			return nil, MutationNone, 0, fmt.Errorf("multiple mutation operators on one target (%s followed by [%s])", mut, inner)
+		}
+		if strings.HasPrefix(inner, "?") {
+			pred, err := parsePredicateInner(inner, advanceSpan(baseSpan, pos+1))
+			if err != nil {
+				return nil, MutationNone, 0, err
+			}
+			preds = append(preds, pred)
+		} else {
+			op, ok := parseMutationOperator(inner)
+			if !ok {
+				return nil, MutationNone, 0, fmt.Errorf("unsupported bracket operator %q", "["+inner+"]")
+			}
+			mut = op
+		}
+		pos = end + 1
+	}
+	return preds, mut, pos, nil
+}
+
+func parseMutationOperator(inner string) (MutationKind, bool) {
+	switch inner {
+	case "+":
+		return MutationAdd, true
+	case "=":
+		return MutationReplace, true
+	case "~":
+		return MutationMutate, true
+	case "-":
+		return MutationDelete, true
+	case "+=":
+		return MutationUpsertReplace, true
+	case "+~":
+		return MutationUpsertMutate, true
+	case "=*":
+		return MutationReplaceAll, true
+	case "~*":
+		return MutationMutateAll, true
+	case "-*":
+		return MutationDeleteAll, true
+	default:
+		return MutationNone, false
+	}
+}
+
+func findMatchingBracket(s string, start int) (int, error) {
+	depth := 0
+	inDouble := false
+	inBacktick := false
+	for i := start; i < len(s); i++ {
+		c := s[i]
+		if inDouble {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i, nil
+			}
+		}
+	}
+	return -1, fmt.Errorf("unterminated bracket expression")
+}
+
+func parsePredicateInner(inner string, sp Span) (Predicate, error) {
+	if !strings.HasPrefix(inner, "?") {
+		return nil, fmt.Errorf("expected '?' in query predicate")
+	}
+	body := strings.TrimSpace(inner[1:])
+	if body == "" {
+		return nil, fmt.Errorf("empty query predicate")
+	}
+	if strings.HasPrefix(body, "#") {
+		return nil, fmt.Errorf("positional and range selectors (%q) are not supported", "[?"+body+"]")
+	}
+	if strings.HasPrefix(body, "=") {
+		rhs := strings.TrimSpace(body[1:])
+		if rhs == "" || strings.HasPrefix(rhs, "=") {
+			return nil, fmt.Errorf("invalid self-value predicate %q", "["+inner+"]")
+		}
+		val, err := ParseExprWithSpan(rhs, advanceSpan(sp, 2))
+		if err != nil {
+			return nil, fmt.Errorf("invalid predicate value: %w", err)
+		}
+		return SelfValuePredicate{Value: val, Span: sp}, nil
+	}
+	if strings.HasPrefix(body, "!") {
+		rest := strings.TrimSpace(body[1:])
+		items, err := parsePredicateList(rest, advanceSpan(sp, 2))
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 1 {
+			return NotPredicate{Inner: items[0], Span: sp}, nil
+		}
+		return NotPredicate{Inner: AndPredicate{Items: items, Span: sp}, Span: sp}, nil
+	}
+	if strings.HasPrefix(body, "or") {
+		afterOr := strings.TrimSpace(body[2:])
+		if strings.HasPrefix(afterOr, "[") {
+			items, err := parsePredicateList(afterOr, advanceSpan(sp, 3))
+			if err != nil {
+				return nil, err
+			}
+			if len(items) < 2 {
+				return nil, fmt.Errorf("[?or...] requires at least two predicates")
+			}
+			return OrPredicate{Items: items, Span: sp}, nil
+		}
+	}
+	return parseFieldPredicate(body, sp)
+}
+
+func parsePredicateList(s string, sp Span) ([]Predicate, error) {
+	if !strings.HasPrefix(s, "[") {
+		return nil, fmt.Errorf("expected bracketed predicate list, got %q", s)
+	}
+	var items []Predicate
+	pos := 0
+	for pos < len(s) {
+		for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+			pos++
+		}
+		if pos >= len(s) {
+			break
+		}
+		if s[pos] != '[' {
+			return nil, fmt.Errorf("unexpected token %q in predicate list", s[pos:])
+		}
+		end, err := findMatchingBracket(s, pos)
+		if err != nil {
+			return nil, err
+		}
+		inner := s[pos+1 : end]
+		if !strings.HasPrefix(inner, "?") {
+			return nil, fmt.Errorf("expected query predicate in logical combinator, got %q", "["+inner+"]")
+		}
+		p, err := parsePredicateInner(inner, advanceSpan(sp, pos+1))
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, p)
+		pos = end + 1
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("empty predicate list")
+	}
+	return items, nil
+}
+
+func parseFieldPredicate(body string, sp Span) (Predicate, error) {
+	var steps []PredicateStep
+	pos := 0
+	for {
+		start := pos
+		for pos < len(body) && isPredicateFieldChar(body[pos]) {
+			pos++
+		}
+		field := body[start:pos]
+		if !identifier(field) {
+			return nil, fmt.Errorf("invalid field name %q in query predicate", field)
+		}
+		var nested []Predicate
+		for pos < len(body) && body[pos] == '[' {
+			end, err := findMatchingBracket(body, pos)
+			if err != nil {
+				return nil, err
+			}
+			inner := body[pos+1 : end]
+			if !strings.HasPrefix(inner, "?") {
+				return nil, fmt.Errorf("nested predicate step %q cannot contain mutation operator", field)
+			}
+			p, err := parsePredicateInner(inner, advanceSpan(sp, pos+1))
+			if err != nil {
+				return nil, err
+			}
+			nested = append(nested, p)
+			pos = end + 1
+		}
+		steps = append(steps, PredicateStep{
+			Field:      field,
+			Predicates: nested,
+			Span:       advanceSpan(sp, start),
+		})
+		if pos < len(body) && body[pos] == '.' {
+			pos++
+			continue
+		}
+		break
+	}
+	for pos < len(body) && (body[pos] == ' ' || body[pos] == '\t') {
+		pos++
+	}
+	if pos >= len(body) || body[pos] != '=' {
+		return nil, fmt.Errorf("expected '=' in field query predicate %q", body)
+	}
+	pos++
+	if pos < len(body) && body[pos] == '=' {
+		return nil, fmt.Errorf("expected single '=' in field query predicate %q", body)
+	}
+	rhs := strings.TrimSpace(body[pos:])
+	if rhs == "" {
+		return nil, fmt.Errorf("missing comparison value in query predicate %q", body)
+	}
+	val, err := ParseExprWithSpan(rhs, advanceSpan(sp, pos))
+	if err != nil {
+		return nil, fmt.Errorf("invalid predicate value: %w", err)
+	}
+	return FieldPredicate{
+		Steps: steps,
+		Value: val,
+		Span:  sp,
+	}, nil
+}
+
+func isPredicateFieldChar(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
+}
+
+func advanceSpan(sp Span, delta int) Span {
+	if sp.Column > 0 {
+		sp.Column += delta
+	}
+	if sp.Offset > 0 || sp.Line > 0 {
+		sp.Offset += delta
+	}
+	return sp
 }
 
 func findUnclosedBacktick(line string) (bool, int) {
@@ -312,6 +1319,88 @@ func findUnclosedBacktick(line string) (bool, int) {
 func isOnlySpaceOrTab(s string) bool {
 	for i := 0; i < len(s); i++ {
 		if s[i] != ' ' && s[i] != '\t' {
+			return false
+		}
+	}
+	return true
+}
+
+func findOpeningBrace(line string) (string, bool, bool, int, error) {
+	n := len(line)
+	inQuote := false
+	inBacktick := false
+	bracketDepth := 0
+	escaped := false
+	for i := 0; i < n; i++ {
+		c := line[i]
+		if inQuote {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+			continue
+		}
+		if c == '`' {
+			inBacktick = true
+			continue
+		}
+		if c == '[' {
+			bracketDepth++
+			continue
+		}
+		if c == ']' && bracketDepth > 0 {
+			bracketDepth--
+			continue
+		}
+		if bracketDepth == 0 && c == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			break
+		}
+		if bracketDepth == 0 && c == '{' {
+			rem := strings.TrimSpace(line[i+1:])
+			if rem == "" || strings.HasPrefix(rem, "#") {
+				return strings.TrimSpace(line[:i]), true, false, i, nil
+			}
+			if strings.HasPrefix(rem, "}") {
+				afterClose := strings.TrimSpace(rem[1:])
+				if afterClose == "" || strings.HasPrefix(afterClose, "#") {
+					return strings.TrimSpace(line[:i]), true, true, i, nil
+				}
+			}
+			return "", false, false, 0, errors.New("unexpected tokens after '{'")
+		}
+	}
+	if inQuote {
+		return "", false, false, 0, errors.New("unterminated quote")
+	}
+	if inBacktick {
+		return "", false, false, 0, errors.New("unterminated backtick string")
+	}
+	return "", false, false, 0, nil
+}
+
+func validPathComponent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, c := range []byte(s) {
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && (c >= '0' && c <= '9' || c == '-' || c == '.' || c == '/')) {
 			return false
 		}
 	}

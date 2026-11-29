@@ -213,14 +213,15 @@ timeout 60s
 	if err != nil {
 		t.Fatalf("v1 sequential root assignments failed: %v", err)
 	}
-	var count int
-	for _, item := range doc.Items {
-		if e, ok := item.(gogenconf.Entry); ok && e.Key == "timeout" {
-			count++
-		}
+	entries := doc.Entries("timeout")
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 sequential root entries preserved in AST, got %d", len(entries))
 	}
-	if count != 2 {
-		t.Fatalf("expected 2 preserved sequential root entries, got %d", count)
+	if lit, ok := entries[0].Value.(gogenconf.Literal); !ok || lit.Value != "30s" {
+		t.Errorf("entry 0 mismatch: %v", entries[0].Value)
+	}
+	if lit, ok := entries[1].Value.(gogenconf.Literal); !ok || lit.Value != "60s" {
+		t.Errorf("entry 1 mismatch: %v", entries[1].Value)
 	}
 }
 
