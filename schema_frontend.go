@@ -296,6 +296,10 @@ func parseFieldDefinition(sec *Section) (Field, error) {
 				if lit, ok := v.Value.(Literal); ok {
 					f.GoName = lit.Value
 				}
+			case "parser":
+				if lit, ok := v.Value.(Literal); ok {
+					f.Parser = lit.Value
+				}
 			case "go_type", "type":
 				if lit, ok := v.Value.(Literal); ok {
 					f.GoType = lit.Value
@@ -584,6 +588,9 @@ func formatSchemaField(b *strings.Builder, f Field, indent string) {
 	fieldIndent := indent + "    "
 	if f.GoName != "" && f.GoName != exportIdentifier(f.Key) {
 		fmt.Fprintf(b, "%sgo_name %s\n", fieldIndent, f.GoName)
+	}
+	if f.Parser != "" {
+		fmt.Fprintf(b, "%sparser %s\n", fieldIndent, FormatExpr(Literal{Value: f.Parser}))
 	}
 	if f.Default != nil {
 		fmt.Fprintf(b, "%sdefault %s\n", fieldIndent, FormatExpr(f.Default))

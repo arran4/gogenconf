@@ -37,6 +37,7 @@ type WorkerConfig struct {
 	Name        string
 	Concurrency string
 }
+type decoderOptions struct{}
 
 var ErrInvalidDefault = errors.New("invalid generated default")
 
@@ -141,6 +142,9 @@ func decodeWorkersConcurrency(ctx context.Context, r *nativeconfig.Registry, e n
 
 // Resolve constructs ordinary Go fields; provider policy alone defers resolution.
 func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Registry, lookup nativeconfig.LookupEnv) (Config, error) {
+	return resolveWithOptions(ctx, d, r, lookup, decoderOptions{})
+}
+func resolveWithOptions(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Registry, lookup nativeconfig.LookupEnv, options decoderOptions) (Config, error) {
 	var c Config
 	if d == nil {
 		return c, fmt.Errorf("nil document")
@@ -334,6 +338,7 @@ type loadSourceSpec struct {
 // LoadOptions configures ordered loading, migration, validation, composition,
 // warnings, and trusted constraint enforcement.
 type LoadOptions struct {
+	decoderOptions
 	Registry       *nativeconfig.Registry
 	LookupEnv      nativeconfig.LookupEnv
 	Migrations     *Migrations
@@ -343,6 +348,7 @@ type LoadOptions struct {
 	Warnings       *[]nativeconfig.Diagnostic
 	WarningHandler func(nativeconfig.Diagnostic)
 	sources        []loadSourceSpec
+	optionErr      error
 }
 
 // LoadOption configures a configuration source or loading option passed to Load / LoadDetailed.
@@ -609,9 +615,13 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	var res LoadResult
 	var options LoadOptions
 	for _, opt := range opts {
-		if opt != nil {
-			opt(&options)
+		if opt == nil {
+			return res, fmt.Errorf("nil load option")
 		}
+		opt(&options)
+	}
+	if options.optionErr != nil {
+		return res, options.optionErr
 	}
 	if len(options.sources) == 0 {
 		return res, fmt.Errorf("no configuration sources provided")
@@ -766,7 +776,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	cfg, err := Resolve(ctx, effective, r, lookup)
+	cfg, err := resolveWithOptions(ctx, effective, r, lookup, options.decoderOptions)
 	if err != nil {
 		return res, err
 	}

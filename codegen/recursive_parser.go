@@ -138,6 +138,7 @@ func (sp *schemaParserGen) render() ([]byte, error) {
 	if mg.opts.ConfigImport == "" && !mg.opts.SkipModel {
 		mg.emitModelTypes(&b)
 	}
+	mg.emitModelFormatters(&b)
 
 	sp.emitAPI(&b)
 	sp.emitStateTypes(&b)

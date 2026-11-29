@@ -18,6 +18,10 @@ func GenerateAppAPI(s m.Schema, o Options) ([]byte, error) {
 
 func emitAppAPI(b *bytes.Buffer, s m.Schema, o Options, qual, rtAlias string) error {
 	p := func(f string, a ...any) { fmt.Fprintf(b, f, a...) }
+	parsers, err := parserDefinitions(s)
+	if err != nil {
+		return err
+	}
 	repl := strings.NewReplacer(
 		"__RT__", rtAlias,
 		"__QUAL__", qual,
@@ -56,6 +60,7 @@ type loadSourceSpec struct {
 // LoadOptions configures ordered loading, migration, validation, composition,
 // warnings, and trusted constraint enforcement.
 type LoadOptions struct {
+	decoderOptions
 	Registry       *__RT__.Registry
 	LookupEnv      __RT__.LookupEnv
 	Migrations     *Migrations
@@ -65,6 +70,7 @@ type LoadOptions struct {
 	Warnings       *[]__RT__.Diagnostic
 	WarningHandler func(__RT__.Diagnostic)
 	sources        []loadSourceSpec
+	optionErr      error
 }
 
 // LoadOption configures a configuration source or loading option passed to Load / LoadDetailed.
@@ -331,9 +337,13 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	var res LoadResult
 	var options LoadOptions
 	for _, opt := range opts {
-		if opt != nil {
-			opt(&options)
+		if opt == nil {
+			return res, fmt.Errorf("nil load option")
 		}
+		opt(&options)
+	}
+	if options.optionErr != nil {
+		return res, options.optionErr
 	}
 	if len(options.sources) == 0 {
 		return res, fmt.Errorf("no configuration sources provided")
@@ -512,7 +522,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	cfg, err := Resolve(ctx, effective, r, lookup)
+	cfg, err := resolveWithOptions(ctx, effective, r, lookup, options.decoderOptions)
 	if err != nil {
 		return res, err
 	}
@@ -591,6 +601,12 @@ func Seed() *__RT__.Document {
 	return d
 }
 `))
+
+	for _, parser := range parsers {
+		field := strings.ToLower(parser.Symbol[:1]) + parser.Symbol[1:]
+		p("// With%s supplies the application-approved implementation for schema parser %q.\n", parser.Symbol, parser.Name)
+		p("func With%s(parse %sFunc) LoadOption { return func(o *LoadOptions) { if parse==nil { o.optionErr=fmt.Errorf(%q); return }; if o.%sSet { o.optionErr=fmt.Errorf(%q); return }; o.%s=parse; o.%sSet=true } }\n", parser.Symbol, parser.Symbol, "nil parser "+parser.Name, field, "duplicate parser "+parser.Name, parser.Symbol, field)
+	}
 
 	// Enrich function
 	p(`// Enrich idempotently adds missing default fields and sections to d,
