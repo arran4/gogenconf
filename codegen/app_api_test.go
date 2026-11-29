@@ -83,10 +83,21 @@ func TestGenerateAppAPIStructure(t *testing.T) {
 	src := string(apiCode)
 	expectedFragments := []string{
 		"const SchemaVersion = 2",
-		"func Load(ctx context.Context, d *gogenconf.Document",
+		"func Load(ctx context.Context, opts ...LoadOption) (Config, error)",
+		"func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error)",
+		"func LoadDocument(ctx context.Context, d *gogenconf.Document, opts ...LoadOption) (Config, error)",
 		"func LoadReader(ctx context.Context, r io.Reader",
 		"func LoadFile(ctx context.Context, path string",
 		"func LoadBytes(ctx context.Context, data []byte",
+		"func DefaultSource() LoadOption",
+		"func WithDefaults() LoadOption",
+		"func File(path string) LoadOption",
+		"func OptionalFile(path string) LoadOption",
+		"func String(src string) LoadOption",
+		"func Parse(r io.Reader) (*gogenconf.Document, error)",
+		"func Compose(layers []gogenconf.SourceLayer, opts gogenconf.CompositionOptions) (*gogenconf.Document, error)",
+		"func WithPolicy(policy *gogenconf.PolicyEnvelope) LoadOption",
+		"func WithWarnings(dst *[]gogenconf.Diagnostic) LoadOption",
 		"func Save(w io.Writer, d *gogenconf.Document",
 		"func SaveFile(path string, d *gogenconf.Document",
 		"func Seed() *gogenconf.Document",
@@ -274,6 +285,88 @@ func main() {
 	}
 	if reloadedDoc.Version != appconfig.SchemaVersion {
 		panic("reloaded document version mismatch")
+	}
+
+	// 8. Ordered composition workflows (Issue #9)
+	sysFile := filepath.Join(os.TempDir(), "appconfig_sys_test.ggc")
+	projFile := filepath.Join(os.TempDir(), "appconfig_proj_test.ggc")
+	defer os.Remove(sysFile)
+	defer os.Remove(projFile)
+	if err := os.WriteFile(sysFile, []byte("config_version 2\nsection service\n    endpoint \"https://sys.example.test\"\nend\n"), 0644); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(projFile, []byte("config_version 2\nsection service\n    token \"proj-token\"\n    token \"proj-token-final\"\nend\n"), 0644); err != nil {
+		panic(err)
+	}
+
+	// Single file Load(ctx, File(...))
+	singleCfg, err := appconfig.Load(ctx, appconfig.File(tmpFile))
+	if err != nil || singleCfg.Service.Token != "secret-api-key" {
+		panic(fmt.Sprintf("single File Load failed: %+v, %v", singleCfg, err))
+	}
+
+	// Ordered Defaults -> System File -> Missing Optional -> Project File + warnings
+	var warns []nativeconfig.Diagnostic
+	multiRes, err := appconfig.LoadDetailed(ctx,
+		appconfig.DefaultSource(),
+		appconfig.File(sysFile),
+		appconfig.OptionalFile(filepath.Join(os.TempDir(), "appconfig_absent_user.ggc")),
+		appconfig.File(projFile),
+		appconfig.WithWarnings(&warns),
+	)
+	if err != nil {
+		panic(fmt.Sprintf("multi-source LoadDetailed failed: %v", err))
+	}
+	if multiRes.Config.Service.Endpoint != "https://sys.example.test" || multiRes.Config.Service.Token != "proj-token-final" {
+		panic(fmt.Sprintf("multi-source config mismatch: %+v", multiRes.Config))
+	}
+	if len(warns) != 1 || warns[0].Code != nativeconfig.CodeSameLayerOverwrite {
+		panic(fmt.Sprintf("expected 1 same_layer_overwrite warning, got %+v", warns))
+	}
+
+	// Programmatic WithDefaults() + String(...)
+	strCfg, err := appconfig.Load(ctx,
+		appconfig.WithDefaults(),
+		appconfig.String("config_version 2\nsection service\n    token \"inline-token\"\nend\n"),
+	)
+	if err != nil || strCfg.Service.Endpoint != "https://default.example.test" || strCfg.Service.Token != "inline-token" {
+		panic(fmt.Sprintf("DefaultSource+String Load failed: %+v, %v", strCfg, err))
+	}
+
+	// Zero-source Load must fail cleanly (no hidden filesystem discovery)
+	if _, err := appconfig.Load(ctx); err == nil {
+		panic("expected empty Load to fail")
+	}
+
+	// Lower-level Parse -> Compose -> Resolve workflow + trusted PolicyEnvelope
+	d1, err := appconfig.Parse(strings.NewReader("config_version 2\nsection service\n    endpoint \"https://allowed.test\"\nend\n"))
+	if err != nil {
+		panic(err)
+	}
+	d2, err := appconfig.Parse(strings.NewReader("config_version 2\nsection service\n    token \"composed-secret\"\nend\n"))
+	if err != nil {
+		panic(err)
+	}
+	composedDoc, err := appconfig.Compose([]nativeconfig.SourceLayer{
+		{Name: "d1", Document: d1},
+		{Name: "d2", Document: d2},
+	}, nativeconfig.CompositionOptions{MaxVersion: appconfig.SchemaVersion})
+	if err != nil {
+		panic(err)
+	}
+	loadedFromDoc, err := appconfig.LoadDocument(ctx, composedDoc)
+	if err != nil || loadedFromDoc.Service.Token != "composed-secret" {
+		panic(fmt.Sprintf("LoadDocument after Compose failed: %+v, %v", loadedFromDoc, err))
+	}
+
+	policy := nativeconfig.NewPolicyEnvelope()
+	policy.RequireAllowedStrings("service.endpoint", []string{"https://sys.example.test"}, "org-policy")
+	if _, err := appconfig.Load(ctx,
+		appconfig.DefaultSource(),
+		appconfig.String("config_version 2\nsection service\n    endpoint \"https://evil.test\"\n    token \"t\"\nend\n"),
+		appconfig.WithPolicy(policy),
+	); err == nil {
+		panic("expected WithPolicy to reject disallowed endpoint")
 	}
 
 	fmt.Println("app config lifecycle succeeded")

@@ -240,6 +240,7 @@ func emitGeneratedDefault(p func(string, ...any), dest, goType string, expr m.Ex
 			for _, item := range v.Items {
 				p("%s=append(%s,*new(%s))\n", dest, dest, elem)
 				emitGeneratedDefault(p, dest+"[len("+dest+")-1]", elem, item, path, sensitive)
+				p("\n")
 			}
 		case *m.List:
 			if v != nil {
@@ -259,7 +260,7 @@ func emitGeneratedDefault(p func(string, ...any), dest, goType string, expr m.Ex
 			for _, entry := range v.Entries {
 				p("var defaultValue %s\n", elem)
 				emitGeneratedDefault(p, "defaultValue", elem, entry.Value, path+"."+entry.Key, sensitive)
-				p("%s[%q]=defaultValue\n", dest, entry.Key)
+				p("\n%s[%q]=defaultValue\n", dest, entry.Key)
 			}
 		case *m.Map:
 			if v != nil {

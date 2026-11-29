@@ -108,15 +108,195 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 // SchemaVersion is the current supported configuration version for this schema.
 const SchemaVersion = 2
 
-type LoadOptions struct {
-	Registry   *nativeconfig.Registry
-	LookupEnv  nativeconfig.LookupEnv
-	Migrations *Migrations
-	Strict     bool
-	SkipEnrich bool
+type loadSourceKind uint8
+
+const (
+	sourceDefaults loadSourceKind = iota
+	sourceFile
+	sourceString
+	sourceBytes
+	sourceReader
+	sourceDocument
+	sourceLayer
+)
+
+type loadSourceSpec struct {
+	kind     loadSourceKind
+	name     string
+	layer    string
+	optional bool
+	trusted  bool
+	text     string
+	data     []byte
+	reader   io.Reader
+	doc      *nativeconfig.Document
+	rawLayer *nativeconfig.SourceLayer
 }
 
+// LoadOptions configures ordered loading, migration, validation, composition,
+// warnings, and trusted constraint enforcement.
+type LoadOptions struct {
+	Registry       *nativeconfig.Registry
+	LookupEnv      nativeconfig.LookupEnv
+	Migrations     *Migrations
+	Strict         bool
+	SkipEnrich     bool
+	Policy         *nativeconfig.PolicyEnvelope
+	Warnings       *[]nativeconfig.Diagnostic
+	WarningHandler func(nativeconfig.Diagnostic)
+	sources        []loadSourceSpec
+}
+
+// LoadOption configures a configuration source or loading option passed to Load / LoadDetailed.
 type LoadOption func(*LoadOptions)
+
+// DefaultSource appends the schema's explicit built-in defaults document (Seed()) as a trusted layer.
+func DefaultSource() LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:    sourceDefaults,
+			name:    "<defaults>",
+			layer:   "defaults",
+			trusted: true,
+		})
+	}
+}
+
+// WithDefaults appends the schema's explicit built-in defaults document (Seed()) as a trusted layer.
+func WithDefaults() LoadOption {
+	return DefaultSource()
+}
+
+// File appends an untrusted configuration file source at path in caller order.
+func File(path string) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:  sourceFile,
+			name:  path,
+			layer: path,
+		})
+	}
+}
+
+// OptionalFile appends an untrusted configuration file source at path that is
+// skipped cleanly when the file does not exist.
+func OptionalFile(path string) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:     sourceFile,
+			name:     path,
+			layer:    path,
+			optional: true,
+		})
+	}
+}
+
+// TrustedFile appends a caller-certified trusted configuration file source at path.
+func TrustedFile(path string) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:    sourceFile,
+			name:    path,
+			layer:   path,
+			trusted: true,
+		})
+	}
+}
+
+// OptionalTrustedFile appends a caller-certified trusted configuration file source at path
+// that is skipped cleanly when the file does not exist.
+func OptionalTrustedFile(path string) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:     sourceFile,
+			name:     path,
+			layer:    path,
+			optional: true,
+			trusted:  true,
+		})
+	}
+}
+
+// String appends a programmatic native configuration source parsed from raw text.
+func String(src string) LoadOption {
+	return NamedString("<string>", src)
+}
+
+// NamedString appends a named programmatic native configuration source parsed from raw text.
+func NamedString(name, src string) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:  sourceString,
+			name:  name,
+			layer: name,
+			text:  src,
+		})
+	}
+}
+
+// Bytes appends a named in-memory native configuration source parsed from data.
+func Bytes(name string, data []byte) LoadOption {
+	copied := append([]byte(nil), data...)
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:  sourceBytes,
+			name:  name,
+			layer: name,
+			data:  copied,
+		})
+	}
+}
+
+// Reader appends a named configuration source read from r.
+func Reader(name string, r io.Reader) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:   sourceReader,
+			name:   name,
+			layer:  name,
+			reader: r,
+		})
+	}
+}
+
+// DocumentSource appends a pre-parsed Document layer (cloned so caller input is never mutated).
+func DocumentSource(name string, doc *nativeconfig.Document) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:  sourceDocument,
+			name:  name,
+			layer: name,
+			doc:   doc,
+		})
+	}
+}
+
+// TrustedDocumentSource appends a caller-certified trusted Document layer.
+func TrustedDocumentSource(name string, doc *nativeconfig.Document) LoadOption {
+	return func(o *LoadOptions) {
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:    sourceDocument,
+			name:    name,
+			layer:   name,
+			doc:     doc,
+			trusted: true,
+		})
+	}
+}
+
+// Layer appends an explicit caller-constructed SourceLayer.
+func Layer(layer nativeconfig.SourceLayer) LoadOption {
+	return func(o *LoadOptions) {
+		copied := layer
+		o.sources = append(o.sources, loadSourceSpec{
+			kind:     sourceLayer,
+			name:     layer.Name,
+			layer:    layer.Layer,
+			trusted:  layer.Trusted,
+			rawLayer: &copied,
+		})
+	}
+}
 
 // WithRegistry overrides the declarer registry used during resolution.
 func WithRegistry(r *nativeconfig.Registry) LoadOption {
@@ -128,7 +308,7 @@ func WithLookupEnv(lookup nativeconfig.LookupEnv) LoadOption {
 	return func(o *LoadOptions) { o.LookupEnv = lookup }
 }
 
-// WithMigrations supplies application migrations applied before validation and binding.
+// WithMigrations supplies application migrations applied before composition, validation, and binding.
 func WithMigrations(m *Migrations) LoadOption {
 	return func(o *LoadOptions) { o.Migrations = m }
 }
@@ -138,75 +318,280 @@ func WithStrict(strict bool) LoadOption {
 	return func(o *LoadOptions) { o.Strict = strict }
 }
 
-// WithSkipEnrich bypasses schema default enrichment during Load.
+// WithSkipEnrich bypasses schema default enrichment during loading.
 func WithSkipEnrich(skip bool) LoadOption {
 	return func(o *LoadOptions) { o.SkipEnrich = skip }
 }
 
-// Load binds an unresolved Document into typed application Config, applying migrations,
-// enrichment, and validation according to options.
-func Load(ctx context.Context, d *nativeconfig.Document, opts ...LoadOption) (Config, error) {
-	if d == nil {
-		return Config{}, fmt.Errorf("nil document")
+// WithPolicy enforces trusted cross-layer policy constraints during loading.
+func WithPolicy(policy *nativeconfig.PolicyEnvelope) LoadOption {
+	return func(o *LoadOptions) { o.Policy = policy }
+}
+
+// WithWarnings appends nonfatal structured composition diagnostics into dst.
+func WithWarnings(dst *[]nativeconfig.Diagnostic) LoadOption {
+	return func(o *LoadOptions) { o.Warnings = dst }
+}
+
+// WithWarningHandler invokes fn for every nonfatal diagnostic emitted during loading.
+func WithWarningHandler(fn func(nativeconfig.Diagnostic)) LoadOption {
+	return func(o *LoadOptions) { o.WarningHandler = fn }
+}
+
+// LoadResult holds the resolved typed Config alongside the effective document,
+// unmutated source documents, and nonfatal diagnostics.
+type LoadResult struct {
+	Config          Config
+	Document        *nativeconfig.Document
+	SourceDocuments []*nativeconfig.Document
+	Warnings        []nativeconfig.Diagnostic
+}
+
+// Parse reads a native configuration document from r.
+func Parse(r io.Reader) (*nativeconfig.Document, error) {
+	return nativeconfig.Parse(r)
+}
+
+// ParseNamed reads a native configuration document from r with source provenance.
+func ParseNamed(r io.Reader, sourceName string) (*nativeconfig.Document, error) {
+	return nativeconfig.ParseNamed(r, sourceName)
+}
+
+// Compose combines caller-ordered source layers into an effective document.
+func Compose(layers []nativeconfig.SourceLayer, opts nativeconfig.CompositionOptions) (*nativeconfig.Document, error) {
+	return nativeconfig.Compose(layers, opts)
+}
+
+// ComposeDetailed combines caller-ordered source layers into an effective document
+// and returns nonfatal diagnostics separately from fatal errors.
+func ComposeDetailed(layers []nativeconfig.SourceLayer, opts nativeconfig.CompositionOptions) (*nativeconfig.ComposeResult, error) {
+	return nativeconfig.ComposeDetailed(layers, opts)
+}
+
+func docHasComposeMutations(doc *nativeconfig.Document) bool {
+	if doc == nil {
+		return false
 	}
+	var walkItems func(items []nativeconfig.Item) bool
+	walkItems = func(items []nativeconfig.Item) bool {
+		for _, it := range items {
+			switch v := it.(type) {
+			case nativeconfig.Entry:
+				if v.Mutation != nativeconfig.MutationNone || len(v.Predicates) > 0 || v.Bodyless {
+					return true
+				}
+				for _, seg := range v.Path {
+					if seg.Mutation != nativeconfig.MutationNone || len(seg.Predicates) > 0 {
+						return true
+					}
+				}
+			case *nativeconfig.Section:
+				if v.Mutation != nativeconfig.MutationNone || len(v.Predicates) > 0 {
+					return true
+				}
+				if walkItems(v.Items) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walkItems(doc.Items)
+}
+
+// Load resolves ordered configuration sources into typed application Config.
+func Load(ctx context.Context, opts ...LoadOption) (Config, error) {
+	res, err := LoadDetailed(ctx, opts...)
+	return res.Config, err
+}
+
+// LoadDetailed resolves ordered configuration sources and returns Config, the effective Document,
+// source documents, and nonfatal diagnostics separately from fatal errors.
+func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
+	var res LoadResult
 	var options LoadOptions
 	for _, opt := range opts {
-		opt(&options)
-	}
-	if options.Migrations != nil {
-		if err := options.Migrations.Apply(d, SchemaVersion); err != nil {
-			return Config{}, fmt.Errorf("migration failed: %w", err)
+		if opt != nil {
+			opt(&options)
 		}
 	}
+	if len(options.sources) == 0 {
+		return res, fmt.Errorf("no configuration sources provided")
+	}
+
+	var layers []nativeconfig.SourceLayer
+	for _, src := range options.sources {
+		var doc *nativeconfig.Document
+		switch src.kind {
+		case sourceDefaults:
+			doc = Seed()
+		case sourceFile:
+			data, err := os.ReadFile(src.name)
+			if err != nil {
+				if src.optional && errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return res, err
+			}
+			parsed, err := nativeconfig.ParseNamed(bytes.NewReader(data), src.name)
+			if err != nil {
+				return res, err
+			}
+			doc = parsed
+		case sourceString:
+			parsed, err := nativeconfig.ParseNamed(strings.NewReader(src.text), src.name)
+			if err != nil {
+				return res, err
+			}
+			doc = parsed
+		case sourceBytes:
+			parsed, err := nativeconfig.ParseNamed(bytes.NewReader(src.data), src.name)
+			if err != nil {
+				return res, err
+			}
+			doc = parsed
+		case sourceReader:
+			if src.reader == nil {
+				return res, fmt.Errorf("nil reader for source %q", src.name)
+			}
+			parsed, err := nativeconfig.ParseNamed(src.reader, src.name)
+			if err != nil {
+				return res, err
+			}
+			doc = parsed
+		case sourceDocument:
+			if src.doc == nil {
+				return res, fmt.Errorf("nil document for source %q", src.name)
+			}
+			doc = src.doc.Clone()
+		case sourceLayer:
+			if src.rawLayer == nil || src.rawLayer.Document == nil {
+				return res, fmt.Errorf("nil document for layer %q", src.name)
+			}
+			cloned := src.rawLayer.Document.Clone()
+			if options.Migrations != nil {
+				if err := options.Migrations.Apply(cloned, SchemaVersion); err != nil {
+					return res, fmt.Errorf("migration failed for layer %q: %w", src.name, err)
+				}
+			}
+			res.SourceDocuments = append(res.SourceDocuments, cloned.Clone())
+			layerCopy := *src.rawLayer
+			layerCopy.Document = cloned
+			layers = append(layers, layerCopy)
+			continue
+		}
+
+		if options.Migrations != nil {
+			if err := options.Migrations.Apply(doc, SchemaVersion); err != nil {
+				return res, fmt.Errorf("migration failed for source %q: %w", src.name, err)
+			}
+		}
+		res.SourceDocuments = append(res.SourceDocuments, doc.Clone())
+		layers = append(layers, nativeconfig.SourceLayer{
+			Name:     src.name,
+			Layer:    src.layer,
+			Document: doc,
+			Trusted:  src.trusted,
+		})
+	}
+
+	if len(layers) == 0 {
+		return res, fmt.Errorf("all optional configuration sources were absent")
+	}
+
+	var sensitivePaths map[string]bool
+	sensitivePaths = map[string]bool{
+		"service.api_key": true,
+	}
+	var warnings []nativeconfig.Diagnostic
+	composeOpts := nativeconfig.CompositionOptions{
+		MaxVersion:     SchemaVersion,
+		SensitivePaths: sensitivePaths,
+		Diagnostics:    &warnings,
+	}
+	composed, err := nativeconfig.ComposeWithPolicyDetailed(layers, composeOpts, options.Policy)
+	res.Warnings = warnings
+	if options.Warnings != nil && len(warnings) > 0 {
+		*options.Warnings = append(*options.Warnings, warnings...)
+	}
+	if options.WarningHandler != nil {
+		for _, w := range warnings {
+			options.WarningHandler(w)
+		}
+	}
+	if err != nil {
+		return res, err
+	}
+
+	effective := composed.Document
+	if len(layers) == 1 && !docHasComposeMutations(layers[0].Document) {
+		effective = layers[0].Document.Clone()
+	}
+	res.Document = effective
+
 	if !options.SkipEnrich {
-		if err := Enrich(d); err != nil {
-			return Config{}, fmt.Errorf("enrichment failed: %w", err)
+		if err := Enrich(effective); err != nil {
+			return res, fmt.Errorf("enrichment failed: %w", err)
 		}
 	}
-	if err := Validate(d, options.Strict); err != nil {
-		return Config{}, fmt.Errorf("validation failed: %w", err)
+	if err := Validate(effective, options.Strict); err != nil {
+		return res, fmt.Errorf("validation failed: %w", err)
 	}
 	r := options.Registry
 	if r == nil {
-		var err error
 		r, err = nativeconfig.NewStandardRegistry()
 		if err != nil {
-			return Config{}, fmt.Errorf("standard registry: %w", err)
+			return res, fmt.Errorf("standard registry: %w", err)
 		}
 	}
 	lookup := options.LookupEnv
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
-	return Resolve(ctx, d, r, lookup)
+	cfg, err := Resolve(ctx, effective, r, lookup)
+	if err != nil {
+		return res, err
+	}
+	res.Config = cfg
+	return res, nil
+}
+
+// LoadDocument migrates, enriches, validates, and resolves a pre-parsed Document into typed application Config.
+func LoadDocument(ctx context.Context, d *nativeconfig.Document, opts ...LoadOption) (Config, error) {
+	if d == nil {
+		return Config{}, fmt.Errorf("nil document")
+	}
+	allOpts := make([]LoadOption, 0, len(opts)+1)
+	allOpts = append(allOpts, DocumentSource(d.HeaderSpan.Source, d))
+	allOpts = append(allOpts, opts...)
+	return Load(ctx, allOpts...)
 }
 
 // LoadReader parses native configuration from r and loads it into typed Config.
 func LoadReader(ctx context.Context, r io.Reader, opts ...LoadOption) (Config, *nativeconfig.Document, error) {
-	d, err := nativeconfig.Parse(r)
-	if err != nil {
-		return Config{}, nil, err
-	}
-	c, err := Load(ctx, d, opts...)
-	if err != nil {
-		return Config{}, d, err
-	}
-	return c, d, nil
+	allOpts := make([]LoadOption, 0, len(opts)+1)
+	allOpts = append(allOpts, Reader("<reader>", r))
+	allOpts = append(allOpts, opts...)
+	res, err := LoadDetailed(ctx, allOpts...)
+	return res.Config, res.Document, err
 }
 
 // LoadFile reads and parses a native configuration file and loads it into typed Config.
 func LoadFile(ctx context.Context, path string, opts ...LoadOption) (Config, *nativeconfig.Document, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return Config{}, nil, err
-	}
-	defer f.Close()
-	return LoadReader(ctx, f, opts...)
+	allOpts := make([]LoadOption, 0, len(opts)+1)
+	allOpts = append(allOpts, File(path))
+	allOpts = append(allOpts, opts...)
+	res, err := LoadDetailed(ctx, allOpts...)
+	return res.Config, res.Document, err
 }
 
 // LoadBytes parses native configuration bytes and loads it into typed Config.
 func LoadBytes(ctx context.Context, data []byte, opts ...LoadOption) (Config, *nativeconfig.Document, error) {
-	return LoadReader(ctx, bytes.NewReader(data), opts...)
+	allOpts := make([]LoadOption, 0, len(opts)+1)
+	allOpts = append(allOpts, Bytes("<bytes>", data))
+	allOpts = append(allOpts, opts...)
+	res, err := LoadDetailed(ctx, allOpts...)
+	return res.Config, res.Document, err
 }
 
 // Save formats an unresolved Document and writes it to w.

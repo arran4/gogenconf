@@ -9,6 +9,91 @@ import (
 	"unicode"
 )
 
+// FormatPredicates renders a predicate chain into canonical bracket notation.
+func FormatPredicates(ps []Predicate) string {
+	if len(ps) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range ps {
+		b.WriteString(FormatPredicate(p))
+	}
+	return b.String()
+}
+
+// FormatPredicate renders a single predicate in canonical bracket notation.
+func FormatPredicate(p Predicate) string {
+	switch v := p.(type) {
+	case FieldPredicate:
+		var b strings.Builder
+		b.WriteString("[?")
+		for i, st := range v.Steps {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(st.Field)
+			b.WriteString(FormatPredicates(st.Predicates))
+		}
+		b.WriteByte('=')
+		b.WriteString(FormatExpr(v.Value))
+		b.WriteByte(']')
+		return b.String()
+	case *FieldPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case SelfValuePredicate:
+		return "[?=" + FormatExpr(v.Value) + "]"
+	case *SelfValuePredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case AndPredicate:
+		return FormatPredicates(v.Items)
+	case *AndPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicates(v.Items)
+	case OrPredicate:
+		return "[?or" + FormatPredicates(v.Items) + "]"
+	case *OrPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case NotPredicate:
+		return "[?!" + FormatPredicate(v.Inner) + "]"
+	case *NotPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	default:
+		return ""
+	}
+}
+
+func formatPathSegment(seg PathSegment) string {
+	var b strings.Builder
+	if seg.TypeQualifier != "" {
+		b.WriteString(seg.TypeQualifier)
+		b.WriteByte(':')
+	}
+	if seg.Name != "" {
+		if seg.Quoted || needsQuote(seg.Name) {
+			b.WriteString(strconv.Quote(seg.Name))
+		} else {
+			b.WriteString(seg.Name)
+		}
+	}
+	b.WriteString(FormatPredicates(seg.Predicates))
+	b.WriteString(seg.Mutation.String())
+	return b.String()
+}
+
 // Format never resolves values and retains the position of every root item,
 // including comments between sections and trailing comments.
 func Format(d *Document) string {
@@ -30,21 +115,26 @@ func Format(d *Document) string {
 					fmt.Fprintf(&b, "config_version %d\n", d.Version)
 				}
 			case *Section:
-				mutStr := ""
-				if v.Mutation != MutationNone {
-					mutStr = v.Mutation.String()
-				}
+				header := formatPathSegment(PathSegment{
+					TypeQualifier: v.TypeQualifier,
+					Name:          v.Name,
+					Quoted:        v.Quoted,
+					Predicates:    v.Predicates,
+					Mutation:      v.Mutation,
+				})
 				if v.Brace {
-					if v.Name == "" {
-						if mutStr != "" {
-							fmt.Fprintf(&b, "%s%s {\n", indent, mutStr)
+					if v.EmptyBrace && len(v.Items) == 0 && len(v.Sections) == 0 {
+						if header == "" {
+							fmt.Fprintf(&b, "%s{}\n", indent)
 						} else {
-							fmt.Fprintf(&b, "%s{\n", indent)
+							fmt.Fprintf(&b, "%s%s {}\n", indent, header)
 						}
-					} else if needsQuote(v.Name) {
-						fmt.Fprintf(&b, "%s%s%s {\n", indent, strconv.Quote(v.Name), mutStr)
+						continue
+					}
+					if header == "" {
+						fmt.Fprintf(&b, "%s{\n", indent)
 					} else {
-						fmt.Fprintf(&b, "%s%s%s {\n", indent, v.Name, mutStr)
+						fmt.Fprintf(&b, "%s%s {\n", indent, header)
 					}
 					subSections := false
 					for _, i := range v.Items {
@@ -61,6 +151,7 @@ func Format(d *Document) string {
 					}
 					fmt.Fprintf(&b, "%s}\n", indent)
 				} else {
+					mutStr := v.Mutation.String()
 					if mutStr != "" {
 						fmt.Fprintf(&b, "%ssection%s %s\n", indent, mutStr, v.Name)
 					} else {
@@ -82,14 +173,33 @@ func Format(d *Document) string {
 					fmt.Fprintf(&b, "%send\n", indent)
 				}
 			case Entry:
-				mutStr := ""
-				if v.Mutation != MutationNone {
-					mutStr = v.Mutation.String()
+				if v.Anonymous {
+					if v.TypeQualifier != "" {
+						fmt.Fprintf(&b, "%s%s: %s\n", indent, v.TypeQualifier, FormatExpr(v.Value))
+					} else {
+						fmt.Fprintf(&b, "%s%s\n", indent, FormatExpr(v.Value))
+					}
+					continue
 				}
-				if v.Value == nil {
-					fmt.Fprintf(&b, "%s%s%s\n", indent, v.Key, mutStr)
+				var head string
+				if len(v.Path) > 0 {
+					parts := make([]string, len(v.Path))
+					for i, seg := range v.Path {
+						parts[i] = formatPathSegment(seg)
+					}
+					head = strings.Join(parts, " ")
 				} else {
-					fmt.Fprintf(&b, "%s%s%s %s\n", indent, v.Key, mutStr, FormatExpr(v.Value))
+					head = formatPathSegment(PathSegment{
+						TypeQualifier: v.TypeQualifier,
+						Name:          v.Key,
+						Predicates:    v.Predicates,
+						Mutation:      v.Mutation,
+					})
+				}
+				if v.Bodyless || v.Value == nil {
+					fmt.Fprintf(&b, "%s%s\n", indent, head)
+				} else {
+					fmt.Fprintf(&b, "%s%s %s\n", indent, head, FormatExpr(v.Value))
 				}
 			case Comment:
 				marker := "#"
@@ -146,12 +256,12 @@ func Format(d *Document) string {
 func FormatExpr(e Expr) string {
 	switch e := e.(type) {
 	case Literal:
-		if bareLiteral(e.Value) {
-			return e.Value
-		}
-		return strconv.Quote(e.Value)
+		return formatLiteral(e)
 	case *Literal:
-		return FormatExpr(*e)
+		if e == nil {
+			return ""
+		}
+		return formatLiteral(*e)
 	case Call:
 		args := make([]string, len(e.Args))
 		for i, a := range e.Args {
@@ -159,6 +269,9 @@ func FormatExpr(e Expr) string {
 		}
 		return e.Name + "(" + strings.Join(args, ", ") + ")"
 	case *Call:
+		if e == nil {
+			return ""
+		}
 		return FormatExpr(*e)
 	case List:
 		items := make([]string, len(e.Items))
@@ -191,12 +304,51 @@ func FormatExpr(e Expr) string {
 	}
 }
 
+func formatLiteral(e Literal) string {
+	switch e.Quote {
+	case QuoteBacktickMultiline:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') && (strings.HasSuffix(e.Value, "\n") || e.Value == "") {
+			var b strings.Builder
+			b.WriteString("`\n")
+			if e.Value != "" {
+				body := strings.TrimSuffix(e.Value, "\n")
+				for _, line := range strings.Split(body, "\n") {
+					if line != "" {
+						b.WriteString(e.Indent)
+						b.WriteString(line)
+					}
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteString(e.Indent)
+			b.WriteByte('`')
+			return b.String()
+		}
+	case QuoteBacktick:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') {
+			if strings.ContainsRune(e.Value, '\n') {
+				return "`\n" + e.Value + "`"
+			}
+			return "`" + e.Value + "`"
+		}
+	case QuoteDouble:
+		return strconv.Quote(e.Value)
+	}
+	if bareLiteral(e.Value) {
+		return e.Value
+	}
+	return strconv.Quote(e.Value)
+}
+
 func bareLiteral(v string) bool {
 	if v == "" {
 		return false
 	}
-	for _, r := range v {
-		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '[' || r == ']' || r == '{' || r == '}' {
+	for i, r := range v {
+		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '`' || r == '[' || r == ']' || r == '{' || r == '}' {
+			return false
+		}
+		if i == 0 && r == '#' {
 			return false
 		}
 	}

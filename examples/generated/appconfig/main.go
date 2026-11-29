@@ -48,13 +48,34 @@ section worker worker-a
 end
 `
 
-	// 2. Load and bind using schema-specialized application API
+	// 2. Load and bind single document via schema-specialized application API
 	cfg, doc, err := appconfig.LoadBytes(ctx, []byte(rawV1Config),
 		appconfig.WithMigrations(migrations),
 		appconfig.WithStrict(true),
 	)
 	if err != nil {
 		panic(fmt.Sprintf("load failed: %v", err))
+	}
+
+	// 2b. Demonstrate ordered multi-source loading (Defaults -> System File -> Missing Optional -> String Overlay)
+	sysFile := filepath.Join(os.TempDir(), "appconfig_system.ggc")
+	defer os.Remove(sysFile)
+	if err := os.WriteFile(sysFile, []byte("config_version 2\nsection service\n    endpoint \"https://sys.example.test\"\n    api_key \"sys-secret-value\"\nend\n"), 0644); err != nil {
+		panic(err)
+	}
+	var diagWarnings []nativeconfig.Diagnostic
+	layeredCfg, err := appconfig.Load(ctx,
+		appconfig.DefaultSource(),
+		appconfig.TrustedFile(sysFile),
+		appconfig.OptionalFile(filepath.Join(os.TempDir(), "does-not-exist-optional.ggc")),
+		appconfig.String("config_version 2\nsection service\n    endpoint \"https://override.example.test\"\nend\n"),
+		appconfig.WithWarnings(&diagWarnings),
+	)
+	if err != nil {
+		panic(fmt.Sprintf("layered load failed: %v", err))
+	}
+	if layeredCfg.Service.Endpoint != "https://override.example.test" || layeredCfg.Service.APIKey != "sys-secret-value" {
+		panic(fmt.Sprintf("unexpected layered config: %+v", layeredCfg))
 	}
 
 	// 3. Business logic accesses concrete, strongly-typed fields

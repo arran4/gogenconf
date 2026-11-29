@@ -261,8 +261,9 @@ apiCode, err := codegen.GenerateAppAPI(schema.Definition(), codegen.Options{
 ```
 
 This delivers a full application lifecycle API with zero runtime dependency on `gogenconf`:
-- **Typed Loading**: `appconfig.Load(ctx, doc, opts...)`, `appconfig.LoadFile(ctx, path, opts...)`, `appconfig.LoadReader(ctx, r, opts...)`, and `appconfig.LoadBytes(ctx, b, opts...)`.
-- **Options**: `WithRegistry(r)`, `WithLookupEnv(fn)`, `WithMigrations(m)`, `WithStrict(bool)`, and `WithSkipEnrich(bool)`.
+- **Ordered & Single-Source Typed Loading**: `appconfig.Load(ctx, opts...)`, `appconfig.LoadDetailed(ctx, opts...)`, `appconfig.LoadDocument(ctx, doc, opts...)`, `appconfig.LoadFile(ctx, path, opts...)`, `appconfig.LoadReader(ctx, r, opts...)`, and `appconfig.LoadBytes(ctx, b, opts...)`.
+- **Source & Option Constructors**: `DefaultSource()` / `WithDefaults()`, `File(path)`, `OptionalFile(path)`, `TrustedFile(path)`, `String(src)`, `Bytes(name, data)`, `DocumentSource(name, doc)`, `WithPolicy(p)`, `WithWarnings(&diags)`, `WithRegistry(r)`, `WithLookupEnv(fn)`, `WithMigrations(m)`, `WithStrict(bool)`, and `WithSkipEnrich(bool)`.
+- **Lower-Level Stages**: `appconfig.Parse(r)`, `appconfig.ParseNamed(r, name)`, `appconfig.Compose(layers, opts)`, `appconfig.ComposeDetailed(layers, opts)`, and `appconfig.Resolve(ctx, doc, r, lookup)`.
 - **Strict vs Forward-Compatible Validation**: `appconfig.Validate(doc, strict)` enforces version and required fields; with `strict: true`, unknown sections or fields are rejected before binding, while non-strict mode preserves unknown content for forward compatibility.
 - **Persistence**: `appconfig.Save(w, doc)` and `appconfig.SaveFile(path, doc)` format and write unresolved documents.
 - **Safe Inspection**: `appconfig.Inspect(doc)` and `appconfig.InspectString(doc)` automatically redact sensitive fields to `[REDACTED]` for safe logging without diagnostic leakage.
