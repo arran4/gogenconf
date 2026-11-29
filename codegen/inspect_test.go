@@ -96,3 +96,85 @@ end
 		t.Fatal("expected LoadAndValidateSchema to fail on unsupported type, but got nil")
 	}
 }
+
+func TestInspectModelGoFirstAndValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	goSrc := `package mycfg
+
+import "net/url"
+
+// gogenconf:root mycfg version 2
+type Config struct {
+	Services map[string]Service ` + "`gogenconf:\"alias=svc\"`" + `
+	Mirrors  []*url.URL         ` + "`gogenconf:\"parser=ParseURL\"`" + `
+	Database Database
+	Secret   string ` + "`gogenconf:\"sensitive\"`" + `
+}
+
+// Service describes an endpoint.
+type Service struct {
+	Port int
+}
+
+// gogenconf:impl MySQL as MySQL
+type Database interface {
+	DSN() string
+}
+
+type MySQL struct {
+	Host string
+}
+
+func (MySQL) DSN() string { return "" }
+
+func ParseURL(s string) (*url.URL, error) {
+	return url.Parse(s)
+}
+`
+	if err := os.WriteFile(filepath.Join(tmpDir, "config.go"), []byte(goSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := codegen.InspectModelSource(tmpDir, "Config", "")
+	if err != nil {
+		t.Fatalf("InspectModelSource failed: %v", err)
+	}
+	if info.Identity != "mycfg" || info.Version != 2 || info.RootType != "Config" {
+		t.Fatalf("unexpected model info header: %+v", info)
+	}
+	txt := info.FormatText()
+	for _, want := range []string{
+		"Type: Config [struct]",
+		"Services: map[string]Service",
+		"aliases=svc",
+		"parser=ParseURL",
+		"Type: Database [interface]",
+		"impl MySQL -> MySQL",
+	} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("FormatText missing %q:\n%s", want, txt)
+		}
+	}
+
+	rawJSON, err := info.JSON()
+	if err != nil || !json.Valid(rawJSON) {
+		t.Fatalf("expected valid JSON output, err=%v", err)
+	}
+
+	// Unregistered external type must fail validation.
+	badDir := t.TempDir()
+	badGo := `package badcfg
+
+import "regexp"
+
+type Config struct {
+	Pattern *regexp.Regexp
+}
+`
+	if err := os.WriteFile(filepath.Join(badDir, "bad.go"), []byte(badGo), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := codegen.LoadAndValidateModel(badDir, "Config", ""); err == nil {
+		t.Fatal("expected unregistered *regexp.Regexp model validation failure, got nil")
+	}
+}

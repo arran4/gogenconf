@@ -103,12 +103,49 @@ end
 		t.Errorf("unexpected plan output: %s", string(planOut))
 	}
 
-	// 6. Verify no files were created or modified in schema directory
+	// 6. Test Go-first schema list, validate, and plan (--go)
+	goDir := filepath.Join(tmpDir, "gocfg")
+	if err := os.MkdirAll(goDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	goSrc := `package gocfg
+
+// gogenconf:root goapp version 1
+type Config struct {
+	Services map[string]Service ` + "`gogenconf:\"alias=svcs\"`" + `
+	Mirrors  []string
+}
+
+type Service struct {
+	Enabled bool
+}
+`
+	if err := os.WriteFile(filepath.Join(goDir, "config.go"), []byte(goSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	goListCmd := exec.Command("go", "run", "./cmd/gogenconf", "schema", "list", "--go", goDir, "--json")
+	goListCmd.Dir = rootPath
+	goListOut, err := goListCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("schema list --go --json failed: %v\nOutput: %s", err, string(goListOut))
+	}
+	if !strings.Contains(string(goListOut), `"identity": "goapp"`) || !strings.Contains(string(goListOut), `"map[string]Service"`) {
+		t.Errorf("unexpected schema list --go output:\n%s", string(goListOut))
+	}
+
+	goValCmd := exec.Command("go", "run", "./cmd/gogenconf", "schema", "validate", "--go", goDir)
+	goValCmd.Dir = rootPath
+	if goValOut, err := goValCmd.CombinedOutput(); err != nil {
+		t.Fatalf("schema validate --go failed: %v\nOutput: %s", err, string(goValOut))
+	}
+
+	// 7. Verify no extra files were created or modified in schema temp directory
 	entries, err := os.ReadDir(tmpDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 2 { // only schema.conf and bad.conf
+	if len(entries) != 3 { // schema.conf, bad.conf, and gocfg/
 		t.Errorf("unexpected files left in temp dir: %d", len(entries))
 	}
 }

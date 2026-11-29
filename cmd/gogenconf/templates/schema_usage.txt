@@ -3,11 +3,11 @@ Usage: gogenconf schema <subcommand>
 
 Subcommands:
 {{if .Recursive}}
-    schema list                              Inspect schema sections, fields, and types
+    schema list                              Inspect schema sections, fields, and Go types
     schema plan                              Inspect the generation plan without writing files
-    schema validate                          Validate declarative schema syntax and generator constraints
+    schema validate                          Validate schema and generator constraints
 {{else}}
-    list       Inspect schema sections, fields, and types
+    list       Inspect schema sections, fields, and Go types
     plan       Inspect the generation plan without writing files
-    validate   Validate declarative schema syntax and generator constraints
+    validate   Validate schema and generator constraints
 {{end}}

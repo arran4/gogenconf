@@ -19,6 +19,8 @@ var _ Cmd = (*SchemaValidate)(nil)
 type SchemaValidate struct {
 	*Schema
 	Flags         *flag.FlagSet
+	goSource      string
+	rootType      string
 	schema        string
 	file          string
 	SubCommands   map[string]func() Cmd
@@ -71,6 +73,28 @@ func (c *SchemaValidate) Execute(args []string) (err error) {
 			_ = value
 			_ = hasValue
 			switch name {
+
+			case "goSource", "first", "go":
+				if !hasValue {
+					if i+1 < len(args) {
+						value = args[i+1]
+						i++
+					} else {
+						return fmt.Errorf("flag %s requires a value", name)
+					}
+				}
+				c.goSource = value
+
+			case "rootType", "root-type":
+				if !hasValue {
+					if i+1 < len(args) {
+						value = args[i+1]
+						i++
+					} else {
+						return fmt.Errorf("flag %s requires a value", name)
+					}
+				}
+				c.rootType = value
 
 			case "schema":
 				if !hasValue {
@@ -141,12 +165,17 @@ func (c *Schema) NewSchemaValidate() *SchemaValidate {
 		SubCommands: make(map[string]func() Cmd),
 	}
 
-	set.StringVar(&v.schema, "schema", "", "Path to declarative schema document")
+	set.StringVar(&v.goSource, "first", "", "Go package directory or .go file for Go discovery")
+	set.StringVar(&v.goSource, "go", "", "Go package directory or .go file for Go discovery")
+
+	set.StringVar(&v.rootType, "root-type", "", "Root Go configuration struct name")
+
+	set.StringVar(&v.schema, "schema", "", "Path to optional declarative schema document")
 	set.Usage = v.Usage
 
 	v.CommandAction = func(c *SchemaValidate) error {
 
-		err := cli.SchemaValidate(c.schema, c.file)
+		err := cli.SchemaValidate(c.goSource, c.rootType, c.schema, c.file)
 		if err != nil {
 			if errors.Is(err, cmd.ErrPrintHelp) {
 				c.Usage()
