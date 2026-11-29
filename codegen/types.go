@@ -1,9 +1,12 @@
 package codegen
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
+	"go/format"
 	"go/parser"
+	"go/token"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +37,8 @@ type TypeInfo struct {
 	IsSlice  bool
 	IsMap    bool
 	IsPtr    bool
+	// Element retains the complete type-directed shape of a collection member.
+	Element *TypeInfo
 }
 
 // ClassifyType inspects and categorizes a Go type expression for code generation.
@@ -52,6 +57,7 @@ func ClassifyType(goType string) (TypeInfo, error) {
 			ElemType: elemType,
 			KeyType:  keyType,
 			IsMap:    true,
+			Element:  &elemInfo,
 		}, nil
 	}
 
@@ -60,58 +66,71 @@ func ClassifyType(goType string) (TypeInfo, error) {
 		return TypeInfo{}, fmt.Errorf("invalid Go type %q: %w", goType, err)
 	}
 
-	var isPtr bool
+	return classifyExpr(expr, goType)
+}
+
+func classifyExpr(expr ast.Expr, goType string) (TypeInfo, error) {
 	if star, ok := expr.(*ast.StarExpr); ok {
-		isPtr = true
-		expr = star.X
+		child, err := classifyExpr(star.X, typeExprString(star.X))
+		if err != nil {
+			return TypeInfo{}, err
+		}
+		child.GoType, child.IsPtr = goType, true
+		return child, nil
 	}
 
-	var isSlice bool
 	if arr, ok := expr.(*ast.ArrayType); ok {
 		if arr.Len != nil {
 			return TypeInfo{}, fmt.Errorf("unsupported fixed-length array %q", goType)
 		}
 		// Special case: []byte
 		if ident, ok := arr.Elt.(*ast.Ident); ok && ident.Name == "byte" {
-			if isPtr {
-				return TypeInfo{GoType: goType, Kind: TypeKindBytes, ElemType: "byte", IsPtr: true}, nil
-			}
 			return TypeInfo{GoType: goType, Kind: TypeKindBytes, ElemType: "byte"}, nil
 		}
-		isSlice = true
-		expr = arr.Elt
+		elemGoType := typeExprString(arr.Elt)
+		elemInfo, err := classifyExpr(arr.Elt, elemGoType)
+		if err != nil {
+			return TypeInfo{}, err
+		}
+		return TypeInfo{
+			GoType:   goType,
+			Kind:     elemInfo.Kind,
+			ElemType: elemGoType,
+			IsSlice:  true,
+			Element:  &elemInfo,
+		}, nil
 	}
 
 	switch node := expr.(type) {
 	case *ast.Ident:
 		switch node.Name {
 		case "string":
-			return TypeInfo{GoType: goType, Kind: TypeKindString, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindString, ElemType: node.Name}, nil
 		case "bool":
-			return TypeInfo{GoType: goType, Kind: TypeKindBool, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindBool, ElemType: node.Name}, nil
 		case "int", "int8", "int16", "int32", "int64":
-			return TypeInfo{GoType: goType, Kind: TypeKindInt, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindInt, ElemType: node.Name}, nil
 		case "uint", "uint8", "uint16", "uint32", "uint64", "uintptr":
-			return TypeInfo{GoType: goType, Kind: TypeKindUint, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindUint, ElemType: node.Name}, nil
 		case "float32", "float64":
-			return TypeInfo{GoType: goType, Kind: TypeKindFloat, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindFloat, ElemType: node.Name}, nil
 		case "byte":
-			return TypeInfo{GoType: goType, Kind: TypeKindUint, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindUint, ElemType: node.Name}, nil
 		default:
 			if !ast.IsExported(node.Name) {
 				return TypeInfo{}, fmt.Errorf("unsupported type mapping %s", goType)
 			}
 			// Named application type identifier
-			return TypeInfo{GoType: goType, Kind: TypeKindCustom, IsSlice: isSlice, IsPtr: isPtr, ElemType: node.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindCustom, ElemType: node.Name}, nil
 		}
 
 	case *ast.SelectorExpr:
 		if pkg, ok := node.X.(*ast.Ident); ok {
 			if pkg.Name == "time" && node.Sel.Name == "Duration" {
-				return TypeInfo{GoType: goType, Kind: TypeKindDuration, IsSlice: isSlice, IsPtr: isPtr, ElemType: "time.Duration"}, nil
+				return TypeInfo{GoType: goType, Kind: TypeKindDuration, ElemType: "time.Duration"}, nil
 			}
 			// Qualified custom type e.g. mypkg.MyType
-			return TypeInfo{GoType: goType, Kind: TypeKindCustom, IsSlice: isSlice, IsPtr: isPtr, ElemType: pkg.Name + "." + node.Sel.Name}, nil
+			return TypeInfo{GoType: goType, Kind: TypeKindCustom, ElemType: pkg.Name + "." + node.Sel.Name}, nil
 		}
 		return TypeInfo{}, fmt.Errorf("unsupported qualified type %q", goType)
 
@@ -120,8 +139,28 @@ func ClassifyType(goType string) (TypeInfo, error) {
 	}
 }
 
+func typeExprString(expr ast.Expr) string {
+	var b bytes.Buffer
+	if err := format.Node(&b, token.NewFileSet(), expr); err != nil {
+		return ""
+	}
+	return b.String()
+}
+
 // ValidateExprDefault checks that a Schema default Expr matches the syntax expected by the type.
 func ValidateExprDefault(ti TypeInfo, expr m.Expr) error {
+	return ValidateExprDefaultPath(ti, "", expr)
+}
+
+// ValidateExprDefaultPath checks that a Schema default Expr matches the syntax expected by ti,
+// reporting errors anchored at fieldPath when provided.
+func ValidateExprDefaultPath(ti TypeInfo, fieldPath string, expr m.Expr) error {
+	prefixErr := func(p, msg string) error {
+		if p == "" {
+			return fmt.Errorf("%s", msg)
+		}
+		return fmt.Errorf("%s: %s", p, msg)
+	}
 	if expr == nil {
 		return nil
 	}
@@ -130,10 +169,26 @@ func ValidateExprDefault(ti TypeInfo, expr m.Expr) error {
 		case m.Map:
 			elemInfo, err := ClassifyType(ti.ElemType)
 			if err != nil {
-				return err
+				return prefixErr(fieldPath, err.Error())
 			}
 			for _, en := range v.Entries {
-				if err := ValidateExprDefault(elemInfo, en.Value); err != nil {
+				if en.Key == "" {
+					return prefixErr(fieldPath, "empty key in map default")
+				}
+				entryPath := en.Key
+				if fieldPath != "" {
+					entryPath = fieldPath + "." + en.Key
+				}
+				if en.Value == nil {
+					return prefixErr(entryPath, "nil entry value in map default")
+				}
+				if _, isCall := en.Value.(m.Call); isCall {
+					return prefixErr(entryPath, "unsupported expression in map default")
+				}
+				if _, isCallPtr := en.Value.(*m.Call); isCallPtr {
+					return prefixErr(entryPath, "unsupported expression in map default")
+				}
+				if err := ValidateExprDefaultPath(elemInfo, entryPath, en.Value); err != nil {
 					return err
 				}
 			}
@@ -142,17 +197,20 @@ func ValidateExprDefault(ti TypeInfo, expr m.Expr) error {
 			if v == nil {
 				return nil
 			}
-			return ValidateExprDefault(ti, *v)
+			return ValidateExprDefaultPath(ti, fieldPath, *v)
 		default:
-			return fmt.Errorf("keyed default requires a map")
+			return prefixErr(fieldPath, "literal or non-map default is unsupported for map fields")
 		}
 	}
 	if ti.IsSlice {
 		switch v := expr.(type) {
 		case m.List:
 			elemInfo := TypeInfo{Kind: ti.Kind, GoType: ti.ElemType, ElemType: ti.ElemType}
+			if ti.Element != nil {
+				elemInfo = *ti.Element
+			}
 			for _, item := range v.Items {
-				if err := ValidateExprDefault(elemInfo, item); err != nil {
+				if err := ValidateExprDefaultPath(elemInfo, fieldPath, item); err != nil {
 					return err
 				}
 			}
@@ -161,11 +219,14 @@ func ValidateExprDefault(ti TypeInfo, expr m.Expr) error {
 			if v == nil {
 				return nil
 			}
-			return ValidateExprDefault(ti, *v)
+			return ValidateExprDefaultPath(ti, fieldPath, *v)
 		}
 	}
 	if lit, ok := literalValue(expr); ok {
-		return ValidateTypeDefault(ti, lit)
+		if err := ValidateTypeDefault(ti, lit); err != nil {
+			return prefixErr(fieldPath, err.Error())
+		}
+		return nil
 	}
 	return nil
 }

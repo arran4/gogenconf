@@ -54,6 +54,90 @@ func Defaults(lookup nativeconfig.LookupEnv) (Config, error) {
 	c.Service.Endpoint = "https://api.internal.net"
 	return c, nil
 }
+func decodeValueError(path string, sensitive bool, span nativeconfig.Span, err error) error {
+	if sensitive {
+		err = errors.New("value conversion failed")
+	}
+	return &nativeconfig.ConfigError{Stage: nativeconfig.StageConvert, Path: path, Source: span, Err: err}
+}
+func decodeServiceEndpoint(ctx context.Context, r *nativeconfig.Registry, e nativeconfig.Expr) (string, error) {
+	var out string
+	var raw string
+	var span nativeconfig.Span
+	switch v := e.(type) {
+	case nativeconfig.Literal:
+		raw = v.Value
+		span = v.Span
+	case *nativeconfig.Literal:
+		if v == nil {
+			return out, decodeValueError("service.endpoint", false, nativeconfig.SpanOf(e), fmt.Errorf("nil literal"))
+		}
+		raw = v.Value
+		span = v.Span
+	default:
+		value, err := nativeconfig.ResolveField[string](ctx, r, e, "service.endpoint", false)
+		if err != nil {
+			return out, err
+		}
+		raw = value
+		span = nativeconfig.SpanOf(e)
+	}
+	_ = span
+	out = raw
+	return out, nil
+}
+func decodeServiceAPIKey(ctx context.Context, r *nativeconfig.Registry, e nativeconfig.Expr) (string, error) {
+	var out string
+	var raw string
+	var span nativeconfig.Span
+	switch v := e.(type) {
+	case nativeconfig.Literal:
+		raw = v.Value
+		span = v.Span
+	case *nativeconfig.Literal:
+		if v == nil {
+			return out, decodeValueError("service.api_key", true, nativeconfig.SpanOf(e), fmt.Errorf("nil literal"))
+		}
+		raw = v.Value
+		span = v.Span
+	default:
+		value, err := nativeconfig.ResolveField[string](ctx, r, e, "service.api_key", true)
+		if err != nil {
+			return out, err
+		}
+		raw = value
+		span = nativeconfig.SpanOf(e)
+	}
+	_ = span
+	out = raw
+	return out, nil
+}
+func decodeWorkersConcurrency(ctx context.Context, r *nativeconfig.Registry, e nativeconfig.Expr) (string, error) {
+	var out string
+	var raw string
+	var span nativeconfig.Span
+	switch v := e.(type) {
+	case nativeconfig.Literal:
+		raw = v.Value
+		span = v.Span
+	case *nativeconfig.Literal:
+		if v == nil {
+			return out, decodeValueError("worker.concurrency", false, nativeconfig.SpanOf(e), fmt.Errorf("nil literal"))
+		}
+		raw = v.Value
+		span = v.Span
+	default:
+		value, err := nativeconfig.ResolveField[string](ctx, r, e, "worker.concurrency", false)
+		if err != nil {
+			return out, err
+		}
+		raw = value
+		span = nativeconfig.SpanOf(e)
+	}
+	_ = span
+	out = raw
+	return out, nil
+}
 
 // Resolve constructs ordinary Go fields; provider policy alone defers resolution.
 func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Registry, lookup nativeconfig.LookupEnv) (Config, error) {
@@ -67,7 +151,7 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 	{
 		e := nativeconfig.BindingValue(d, "service", "endpoint", nativeconfig.Literal{Value: "https://api.internal.net"}, "", false, lookup)
 		if e != nil {
-			value, err := nativeconfig.ResolveField[string](ctx, r, e, "service.endpoint", false)
+			value, err := decodeServiceEndpoint(ctx, r, e)
 			if err != nil {
 				return Config{}, err
 			}
@@ -90,7 +174,7 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 			return Config{}, fmt.Errorf("missing required field service.api_key")
 		}
 		if e != nil {
-			value, err := nativeconfig.ResolveField[string](ctx, r, e, "service.api_key", true)
+			value, err := decodeServiceAPIKey(ctx, r, e)
 			if err != nil {
 				return Config{}, err
 			}
@@ -117,6 +201,7 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 			return Config{}, fmt.Errorf("validate %s: %w", "service", err)
 		}
 	}
+	seenRepWorkers := map[string]int{}
 	for _, section := range d.Sections {
 		if !strings.HasPrefix(section.Name, "worker ") {
 			continue
@@ -126,7 +211,7 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 		{
 			e := nativeconfig.BindingValue(d, section.Name, "concurrency", nativeconfig.Literal{Value: "4"}, "", false, lookup)
 			if e != nil {
-				value, err := nativeconfig.ResolveField[string](ctx, r, e, "worker.concurrency", false)
+				value, err := decodeWorkersConcurrency(ctx, r, e)
 				if err != nil {
 					return Config{}, err
 				}
@@ -153,7 +238,57 @@ func Resolve(ctx context.Context, d *nativeconfig.Document, r *nativeconfig.Regi
 				return Config{}, fmt.Errorf("validate %s: %w", "worker", err)
 			}
 		}
-		c.Workers = append(c.Workers, v)
+		if ri, ok := seenRepWorkers[v.Name]; ok {
+			c.Workers[ri] = v
+		} else {
+			seenRepWorkers[v.Name] = len(c.Workers)
+			c.Workers = append(c.Workers, v)
+		}
+	}
+	for _, group := range d.Sections {
+		if group.Name != "worker" || !group.Brace {
+			continue
+		}
+		for _, section := range group.Sections {
+			var v WorkerConfig
+			v.Name = section.Name
+			{
+				e := nativeconfig.SectionBindingValue(section, "concurrency", nativeconfig.Literal{Value: "4"}, "", false, lookup)
+				if e != nil {
+					decoded, err := decodeWorkersConcurrency(ctx, r, e)
+					if err != nil {
+						return Config{}, err
+					}
+					if s, ok := any(&decoded).(interface{ SanitizeConfig() error }); ok {
+						if err := s.SanitizeConfig(); err != nil {
+							return Config{}, fmt.Errorf("sanitize %s: %w", "worker.concurrency", err)
+						}
+					}
+					if v, ok := any(&decoded).(interface{ ValidateConfig() error }); ok {
+						if err := v.ValidateConfig(); err != nil {
+							return Config{}, fmt.Errorf("validate %s: %w", "worker.concurrency", err)
+						}
+					}
+					v.Concurrency = decoded
+				}
+			}
+			if s, ok := any(&v).(interface{ SanitizeConfig() error }); ok {
+				if err := s.SanitizeConfig(); err != nil {
+					return Config{}, fmt.Errorf("sanitize %s: %w", "worker", err)
+				}
+			}
+			if v, ok := any(&v).(interface{ ValidateConfig() error }); ok {
+				if err := v.ValidateConfig(); err != nil {
+					return Config{}, fmt.Errorf("validate %s: %w", "worker", err)
+				}
+			}
+			if ri, ok := seenRepWorkers[v.Name]; ok {
+				c.Workers[ri] = v
+			} else {
+				seenRepWorkers[v.Name] = len(c.Workers)
+				c.Workers = append(c.Workers, v)
+			}
+		}
 	}
 	if s, ok := any(&c).(interface{ SanitizeConfig() error }); ok {
 		if err := s.SanitizeConfig(); err != nil {
@@ -566,9 +701,29 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	sensitivePaths = map[string]bool{
 		"service.api_key": true,
 	}
+	schemaID := ""
+	rawSchemaID := ""
+	for _, l := range layers {
+		if l.Document == nil {
+			continue
+		}
+		if l.Document.Version > SchemaVersion || l.Document.Version < 0 {
+			return res, &nativeconfig.ConfigError{
+				Stage:  nativeconfig.StageValidate,
+				Source: l.Document.HeaderSpan,
+				Err:    fmt.Errorf("configuration version %d is newer than supported version %d", l.Document.Version, SchemaVersion),
+			}
+		}
+		if rawSchemaID != "" && l.Document.Identity != schemaID && l.Document.Identity != rawSchemaID {
+			return res, &nativeconfig.ConfigError{
+				Stage:  nativeconfig.StageValidate,
+				Source: l.Document.HeaderSpan,
+				Err:    fmt.Errorf("expected config identity %q, got %q", schemaID, l.Document.Identity),
+			}
+		}
+	}
 	var warnings []nativeconfig.Diagnostic
 	composeOpts := nativeconfig.CompositionOptions{
-		MaxVersion:     SchemaVersion,
 		SensitivePaths: sensitivePaths,
 		Diagnostics:    &warnings,
 	}
@@ -587,7 +742,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	}
 
 	effective := composed.Document
-	if len(layers) == 1 && !docHasComposeMutations(layers[0].Document) {
+	if len(layers) == 1 && len(warnings) == 0 && !docHasComposeMutations(layers[0].Document) {
 		effective = layers[0].Document.Clone()
 	}
 	res.Document = effective
@@ -598,7 +753,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 		}
 	}
 	if err := Validate(effective, options.Strict); err != nil {
-		return res, fmt.Errorf("validation failed: %w", err)
+		return res, err
 	}
 	r := options.Registry
 	if r == nil {
@@ -708,16 +863,123 @@ func Enrich(d *nativeconfig.Document) error {
 			}
 			d.AddSection(s)
 		}
-		if _, _, ok := s.Entry("endpoint"); !ok {
-			s.Items = append(s.Items, nativeconfig.Entry{Key: "endpoint", Value: nativeconfig.Literal{Value: "https://api.internal.net"}, Defaulted: true})
-		}
+		enrichSection_Service(s)
 	}
 	for _, s := range d.Sections {
-		if !strings.HasPrefix(s.Name, "worker ") {
+		if strings.HasPrefix(s.Name, "worker ") {
+			enrichSection_Workers(s)
+		}
+	}
+	for _, group := range d.Sections {
+		if group.Name == "worker" && group.Brace {
+			for _, s := range group.Sections {
+				enrichSection_Workers(s)
+			}
+		}
+	}
+	return nil
+}
+
+func enrichSection_Service(s *nativeconfig.Section) {
+	if _, _, ok := s.Entry("endpoint"); !ok {
+		s.Items = append(s.Items, nativeconfig.Entry{Key: "endpoint", Value: nativeconfig.Literal{Value: "https://api.internal.net"}, Defaulted: true})
+	}
+}
+
+func enrichSection_Workers(s *nativeconfig.Section) {
+	if _, _, ok := s.Entry("concurrency"); !ok {
+		s.Items = append(s.Items, nativeconfig.Entry{Key: "concurrency", Value: nativeconfig.Literal{Value: "4"}, Defaulted: true})
+	}
+}
+
+func validateRepeatedIdentity(rawName, prefix, pathPrefix string, span nativeconfig.Span) (string, error) {
+	ident := strings.TrimSpace(strings.TrimPrefix(rawName, prefix+" "))
+	if ident == "" || strings.ContainsAny(ident, " \t") {
+		return "", &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: pathPrefix, Source: span, Err: fmt.Errorf("malformed repeated section identity in %q", rawName)}
+	}
+	return ident, nil
+}
+
+func validateSection_Service(sNode *nativeconfig.Section, path string, strict bool) error {
+	if sNode == nil {
+		return nil
+	}
+	for _, item := range sNode.Items {
+		entry, ok := item.(nativeconfig.Entry)
+		if !ok {
 			continue
 		}
-		if _, _, ok := s.Entry("concurrency"); !ok {
-			s.Items = append(s.Items, nativeconfig.Entry{Key: "concurrency", Value: nativeconfig.Literal{Value: "4"}, Defaulted: true})
+		if entry.Anonymous {
+			if strict {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: path, Source: entry.Span, Err: fmt.Errorf("unexpected anonymous entry in section %q", path)}
+			}
+			continue
+		}
+		switch entry.Key {
+		}
+		if strict {
+			switch entry.Key {
+			case "endpoint":
+			case "api_key":
+			case "legacy_token":
+			default:
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: path + "." + entry.Key, Source: entry.Span, Err: fmt.Errorf("unknown field %q in section %q", entry.Key, path)}
+			}
+		}
+	}
+	if e, _, ok := sNode.Entry("api_key"); !ok || e.Value == nil {
+		return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: path + "." + "api_key", Source: sNode.Span, Err: fmt.Errorf("missing required field %q", path+"."+"api_key")}
+	}
+	for _, childSec := range sNode.Sections {
+		switch {
+		default:
+			if strict {
+				unknownPath := path + "." + childSec.Name
+				if childSec.Name == "" {
+					unknownPath = path
+				}
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: unknownPath, Source: childSec.Span, Err: fmt.Errorf("unknown section %q in %q", childSec.Name, path)}
+			}
+		}
+	}
+	return nil
+}
+
+func validateSection_Workers(sNode *nativeconfig.Section, path string, strict bool) error {
+	if sNode == nil {
+		return nil
+	}
+	for _, item := range sNode.Items {
+		entry, ok := item.(nativeconfig.Entry)
+		if !ok {
+			continue
+		}
+		if entry.Anonymous {
+			if strict {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: path, Source: entry.Span, Err: fmt.Errorf("unexpected anonymous entry in section %q", path)}
+			}
+			continue
+		}
+		switch entry.Key {
+		}
+		if strict {
+			switch entry.Key {
+			case "concurrency":
+			default:
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: path + "." + entry.Key, Source: entry.Span, Err: fmt.Errorf("unknown field %q in section %q", entry.Key, path)}
+			}
+		}
+	}
+	for _, childSec := range sNode.Sections {
+		switch {
+		default:
+			if strict {
+				unknownPath := path + "." + childSec.Name
+				if childSec.Name == "" {
+					unknownPath = path
+				}
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: unknownPath, Source: childSec.Span, Err: fmt.Errorf("unknown section %q in %q", childSec.Name, path)}
+			}
 		}
 	}
 	return nil
@@ -729,34 +991,81 @@ func Validate(d *nativeconfig.Document, strict bool) error {
 	if d == nil {
 		return fmt.Errorf("nil document")
 	}
+	if d.Version < 0 {
+		return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Source: d.HeaderSpan, Err: fmt.Errorf("invalid configuration version")}
+	}
 	if d.Version > SchemaVersion {
-		return fmt.Errorf("configuration version %d is newer than supported version %d", d.Version, SchemaVersion)
+		return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Source: d.HeaderSpan, Err: fmt.Errorf("configuration version %d is newer than supported version %d", d.Version, SchemaVersion)}
 	}
-	{
-		s := d.Section("service")
-		if s == nil {
-			return fmt.Errorf("missing required section %q", "service")
+	for _, item := range d.Items {
+		entry, ok := item.(nativeconfig.Entry)
+		if !ok {
+			continue
 		}
-		if e, _, ok := s.Entry("api_key"); !ok || e.Value == nil {
-			return fmt.Errorf("missing required field %s.%s", "service", "api_key")
-		}
-	}
-	if strict {
-		for _, s := range d.Sections {
-			switch {
-			case s.Name == "service":
-			case strings.HasPrefix(s.Name, "worker "):
-			default:
-				return fmt.Errorf("unknown section %q", s.Name)
+		if entry.Anonymous {
+			if strict {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Source: entry.Span, Err: fmt.Errorf("unexpected anonymous entry at root")}
 			}
-			for _, item := range s.Items {
+			continue
+		}
+		switch entry.Key {
+		}
+		if strict {
+			switch entry.Key {
+			default:
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: entry.Key, Source: entry.Span, Err: fmt.Errorf("unknown root field %q", entry.Key)}
+			}
+		}
+	}
+	found_Service := false
+	_ = found_Service
+	for _, sNode := range d.Sections {
+		switch {
+		case sNode.Name == "service":
+			found_Service = true
+			if err := validateSection_Service(sNode, "service", strict); err != nil {
+				return err
+			}
+		case strings.HasPrefix(sNode.Name, "service "):
+			return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "service", Source: sNode.Span, Err: fmt.Errorf("section %q does not accept a named identity", "service")}
+		case strings.HasPrefix(sNode.Name, "worker "):
+			ident, err := validateRepeatedIdentity(sNode.Name, "worker", "worker", sNode.Span)
+			if err != nil {
+				return err
+			}
+			secPath := "worker" + "." + ident
+			if err := validateSection_Workers(sNode, secPath, strict); err != nil {
+				return err
+			}
+		case sNode.Name == "worker":
+			if !sNode.Brace {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "worker", Source: sNode.Span, Err: fmt.Errorf("repeated section %q requires a named instance", "worker")}
+			}
+			for _, item := range sNode.Items {
 				if entry, ok := item.(nativeconfig.Entry); ok {
-					if _, ok := Field(s.Name, entry.Key); !ok {
-						return fmt.Errorf("unknown field %q in section %q", entry.Key, s.Name)
-					}
+					return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "worker" + "." + entry.Key, Source: entry.Span, Err: fmt.Errorf("repeated section %q requires a named instance before field %q", "worker", entry.Key)}
 				}
 			}
+			if len(sNode.Sections) == 0 {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "worker", Source: sNode.Span, Err: fmt.Errorf("repeated section %q requires a named instance", "worker")}
+			}
+			for _, inst := range sNode.Sections {
+				if inst.Name == "" || strings.ContainsAny(inst.Name, " \t") {
+					return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "worker", Source: inst.Span, Err: fmt.Errorf("malformed repeated section identity %q for %q", inst.Name, "worker")}
+				}
+				secPath := "worker" + "." + inst.Name
+				if err := validateSection_Workers(inst, secPath, strict); err != nil {
+					return err
+				}
+			}
+		default:
+			if strict {
+				return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: sNode.Name, Source: sNode.Span, Err: fmt.Errorf("unknown section %q", sNode.Name)}
+			}
 		}
+	}
+	if !found_Service {
+		return &nativeconfig.ConfigError{Stage: nativeconfig.StageValidate, Path: "service" + "." + "api_key", Source: d.HeaderSpan, Err: fmt.Errorf("missing required section %q", "service")}
 	}
 	return nil
 }
@@ -767,13 +1076,26 @@ func Inspect(d *nativeconfig.Document) *nativeconfig.Document {
 		return nil
 	}
 	cloned := d.Clone()
+	for i, item := range cloned.Items {
+		if entry, ok := item.(nativeconfig.Entry); ok {
+			if IsSensitive("", entry.Key) {
+				entry.Value = nativeconfig.Literal{Value: "[REDACTED]"}
+				cloned.Items[i] = entry
+			}
+		}
+	}
 	for _, s := range cloned.Sections {
-		for i, item := range s.Items {
-			if entry, ok := item.(nativeconfig.Entry); ok {
-				if IsSensitive(s.Name, entry.Key) {
-					entry.Value = nativeconfig.Literal{Value: "[REDACTED]"}
-					s.Items[i] = entry
-				}
+		if s.Name == "service" {
+			inspectSection_Service(s)
+		}
+	}
+	for _, s := range cloned.Sections {
+		if strings.HasPrefix(s.Name, "worker ") {
+			inspectSection_Workers(s)
+		}
+		if s.Name == "worker" && s.Brace {
+			for _, inst := range s.Sections {
+				inspectSection_Workers(inst)
 			}
 		}
 	}
@@ -786,6 +1108,24 @@ func InspectString(d *nativeconfig.Document) string {
 		return ""
 	}
 	return nativeconfig.Format(Inspect(d))
+}
+
+func inspectSection_Service(s *nativeconfig.Section) {
+	if s == nil {
+		return
+	}
+	for i, item := range s.Items {
+		if entry, ok := item.(nativeconfig.Entry); ok && entry.Key == "api_key" {
+			entry.Value = nativeconfig.Literal{Value: "[REDACTED]"}
+			s.Items[i] = entry
+		}
+	}
+}
+
+func inspectSection_Workers(s *nativeconfig.Section) {
+	if s == nil {
+		return
+	}
 }
 
 // FieldMeta describes runtime schema metadata for a configuration field.
@@ -801,59 +1141,65 @@ type FieldMeta struct {
 
 // Field looks up field metadata for section and key.
 func Field(section, key string) (FieldMeta, bool) {
-	baseSection := section
-	if strings.HasPrefix(section, "worker ") {
-		baseSection = "worker"
+	if section == "" || section == "." {
+		switch key {
+		}
+		return FieldMeta{}, false
 	}
+	baseSection := normalizeSectionMetaPath(section)
 	switch baseSection {
 	case "service":
 		switch key {
 		case "endpoint":
-			return FieldMeta{
-				Key:        "endpoint",
-				Section:    "service",
-				Required:   false,
-				Sensitive:  false,
-				InputOnly:  false,
-				Writable:   true,
-				Deprecated: false,
-			}, true
+			return FieldMeta{Key: "endpoint", Section: "service", Required: false, Sensitive: false, InputOnly: false, Writable: true, Deprecated: false}, true
 		case "api_key":
-			return FieldMeta{
-				Key:        "api_key",
-				Section:    "service",
-				Required:   true,
-				Sensitive:  true,
-				InputOnly:  false,
-				Writable:   true,
-				Deprecated: false,
-			}, true
+			return FieldMeta{Key: "api_key", Section: "service", Required: true, Sensitive: true, InputOnly: false, Writable: true, Deprecated: false}, true
 		case "legacy_token":
-			return FieldMeta{
-				Key:        "legacy_token",
-				Section:    "service",
-				Required:   false,
-				Sensitive:  false,
-				InputOnly:  true,
-				Writable:   false,
-				Deprecated: true,
-			}, true
+			return FieldMeta{Key: "legacy_token", Section: "service", Required: false, Sensitive: false, InputOnly: true, Writable: false, Deprecated: true}, true
 		}
 	case "worker":
 		switch key {
 		case "concurrency":
-			return FieldMeta{
-				Key:        "concurrency",
-				Section:    "worker",
-				Required:   false,
-				Sensitive:  false,
-				InputOnly:  false,
-				Writable:   true,
-				Deprecated: false,
-			}, true
+			return FieldMeta{Key: "concurrency", Section: "worker", Required: false, Sensitive: false, InputOnly: false, Writable: true, Deprecated: false}, true
 		}
 	}
 	return FieldMeta{}, false
+}
+
+func normalizeSectionMetaPath(section string) string {
+	var tokens []string
+	for _, part := range strings.Split(section, ".") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		tokens = append(tokens, strings.Fields(part)...)
+	}
+	if len(tokens) == 0 {
+		return section
+	}
+	canonical := strings.Join(tokens, ".")
+	if isDeclaredSectionPath(canonical) {
+		return canonical
+	}
+	if tokens[0] == "worker" && len(tokens) >= 2 {
+		if len(tokens) == 2 {
+			return "worker"
+		}
+		return "worker" + "." + strings.Join(tokens[2:], ".")
+	}
+	return canonical
+}
+
+func isDeclaredSectionPath(sectionPath string) bool {
+	switch sectionPath {
+	case "service":
+		return true
+	case "worker":
+		return true
+	default:
+		return false
+	}
 }
 
 func IsSensitive(section, key string) bool {
@@ -937,8 +1283,6 @@ func Sample() *nativeconfig.Document {
 		sec.Set("endpoint", nativeconfig.Literal{Value: "https://api.internal.net"})
 		sec.Items = append(sec.Items, nativeconfig.Blank{})
 		sec.Items = append(sec.Items, nativeconfig.Comment{Kind: nativeconfig.DocumentationComment, Text: "API authentication key."})
-		sec.Items = append(sec.Items, nativeconfig.Comment{Kind: nativeconfig.DocumentationComment, Text: "Examples (inactive):"})
-		sec.Items = append(sec.Items, nativeconfig.Comment{Kind: nativeconfig.DocumentationComment, Text: "  " + "api_key" + " " + "from_env(API_KEY)"})
 		sec.Items = append(sec.Items, nativeconfig.Blank{})
 		d.AddSection(sec)
 		d.Items = append(d.Items, nativeconfig.Blank{})

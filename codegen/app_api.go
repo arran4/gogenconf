@@ -18,7 +18,12 @@ func GenerateAppAPI(s m.Schema, o Options) ([]byte, error) {
 
 func emitAppAPI(b *bytes.Buffer, s m.Schema, o Options, qual, rtAlias string) error {
 	p := func(f string, a ...any) { fmt.Fprintf(b, f, a...) }
-	repl := strings.NewReplacer("__RT__", rtAlias, "__QUAL__", qual)
+	repl := strings.NewReplacer(
+		"__RT__", rtAlias,
+		"__QUAL__", qual,
+		"__SCHEMA_ID__", fmt.Sprintf("%q", strings.TrimSuffix(s.Identity, "-schema")),
+		"__RAW_SCHEMA_ID__", fmt.Sprintf("%q", s.Identity),
+	)
 
 	p("// SchemaVersion is the current supported configuration version for this schema.\n")
 	p("const SchemaVersion = %d\n\n", s.Version)
@@ -419,18 +424,52 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 
 	// Emit sensitive path registry derived from schema metadata for Compose/Policy diagnostics
 	p("\tsensitivePaths = map[string]bool{\n")
-	for _, sec := range s.Sections {
-		for _, f := range sec.Fields {
-			if f.Sensitive {
-				p("\t\t%q: true,\n", sec.Name+"."+f.Key)
+	var emitSensPaths func(fields []m.Field, secs []m.SectionDefinition, prefix string)
+	emitSensPaths = func(fields []m.Field, secs []m.SectionDefinition, prefix string) {
+		for _, f := range fields {
+			if !f.Sensitive {
+				continue
+			}
+			fp := f.Key
+			if prefix != "" {
+				fp = prefix + "." + f.Key
+			}
+			p("\t\t%q: true,\n", fp)
+		}
+		for _, sec := range secs {
+			sp := sec.Name
+			if prefix != "" {
+				sp = prefix + "." + sec.Name
+			}
+			emitSensPaths(sec.Fields, sec.Children, sp)
+		}
+	}
+	emitSensPaths(s.RootFields, s.Sections, "")
+	p("\t}\n")
+
+	b.WriteString(repl.Replace(`	schemaID := __SCHEMA_ID__
+	rawSchemaID := __RAW_SCHEMA_ID__
+	for _, l := range layers {
+		if l.Document == nil {
+			continue
+		}
+		if l.Document.Version > SchemaVersion || l.Document.Version < 0 {
+			return res, &__RT__.ConfigError{
+				Stage:  __RT__.StageValidate,
+				Source: l.Document.HeaderSpan,
+				Err:    fmt.Errorf("configuration version %d is newer than supported version %d", l.Document.Version, SchemaVersion),
+			}
+		}
+		if rawSchemaID != "" && l.Document.Identity != schemaID && l.Document.Identity != rawSchemaID {
+			return res, &__RT__.ConfigError{
+				Stage:  __RT__.StageValidate,
+				Source: l.Document.HeaderSpan,
+				Err:    fmt.Errorf("expected config identity %q, got %q", schemaID, l.Document.Identity),
 			}
 		}
 	}
-	p("\t}\n")
-
-	b.WriteString(repl.Replace(`	var warnings []__RT__.Diagnostic
+	var warnings []__RT__.Diagnostic
 	composeOpts := __RT__.CompositionOptions{
-		MaxVersion:     SchemaVersion,
 		SensitivePaths: sensitivePaths,
 		Diagnostics:    &warnings,
 	}
@@ -449,7 +488,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 	}
 
 	effective := composed.Document
-	if len(layers) == 1 && !docHasComposeMutations(layers[0].Document) {
+	if len(layers) == 1 && len(warnings) == 0 && !docHasComposeMutations(layers[0].Document) {
 		effective = layers[0].Document.Clone()
 	}
 	res.Document = effective
@@ -460,7 +499,7 @@ func LoadDetailed(ctx context.Context, opts ...LoadOption) (LoadResult, error) {
 		}
 	}
 	if err := Validate(effective, options.Strict); err != nil {
-		return res, fmt.Errorf("validation failed: %w", err)
+		return res, err
 	}
 	r := options.Registry
 	if r == nil {
@@ -565,28 +604,35 @@ func Enrich(d *%s.Document) error {
 	}
 `, rtAlias)
 
+	for _, f := range s.RootFields {
+		if f.InputOnly || f.RuntimeOnly || f.Default == nil {
+			continue
+		}
+		ex, err := expressionWithPkg(f.Default, rtAlias)
+		if err != nil {
+			return err
+		}
+		p(`	if _, _, ok := d.Entry(%q); !ok {
+		d.Items = append(d.Items, %s.Entry{Key: %q, Value: %s, Defaulted: true})
+	}
+`, f.Key, rtAlias, f.Key, ex)
+	}
+
 	for _, sec := range s.Sections {
 		if sec.Repeated {
 			p(`	for _, s := range d.Sections {
-		if !strings.HasPrefix(s.Name, %q) {
-			continue
+		if strings.HasPrefix(s.Name, %q) {
+			enrichSection_%s(s)
 		}
-`, sec.Name+" ")
-			for _, f := range sec.Fields {
-				if f.InputOnly || f.RuntimeOnly || f.Default == nil {
-					continue
-				}
-				ex, err := expressionWithPkg(f.Default, rtAlias)
-				if err != nil {
-					return err
-				}
-				p(`		if _, _, ok := s.Entry(%q); !ok {
-			s.Items = append(s.Items, %s.Entry{Key: %q, Value: %s, Defaulted: true})
-		}
-`, f.Key, rtAlias, f.Key, ex)
+	}
+	for _, group := range d.Sections {
+		if group.Name == %q && group.Brace {
+			for _, s := range group.Sections {
+				enrichSection_%s(s)
 			}
-			p(`	}
-`)
+		}
+	}
+`, sec.Name+" ", sec.GoName, sec.Name, sec.GoName)
 		} else {
 			p(`	{
 		s := d.Section(%q)
@@ -597,27 +643,36 @@ func Enrich(d *%s.Document) error {
 			}
 			d.AddSection(s)
 		}
-`, sec.Name, rtAlias, sec.Name, rtAlias)
-			for _, f := range sec.Fields {
-				if f.InputOnly || f.RuntimeOnly || f.Default == nil {
-					continue
-				}
-				ex, err := expressionWithPkg(f.Default, rtAlias)
-				if err != nil {
-					return err
-				}
-				p(`		if _, _, ok := s.Entry(%q); !ok {
-			s.Items = append(s.Items, %s.Entry{Key: %q, Value: %s, Defaulted: true})
-		}
-`, f.Key, rtAlias, f.Key, ex)
-			}
-			p(`	}
-`)
+		enrichSection_%s(s)
+	}
+`, sec.Name, rtAlias, sec.Name, rtAlias, sec.GoName)
 		}
 	}
 	p(`	return nil
 }
+
 `)
+	for _, sec := range s.Sections {
+		if err := emitSectionEnricher(b, sec, sec.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
+
+	p(`func validateRepeatedIdentity(rawName, prefix, pathPrefix string, span %s.Span) (string, error) {
+	ident := strings.TrimSpace(strings.TrimPrefix(rawName, prefix+" "))
+	if ident == "" || strings.ContainsAny(ident, " \t") {
+		return "", &%s.ConfigError{Stage: %s.StageValidate, Path: pathPrefix, Source: span, Err: fmt.Errorf("malformed repeated section identity in %%q", rawName)}
+	}
+	return ident, nil
+}
+
+`, rtAlias, rtAlias, rtAlias)
+
+	for _, sec := range s.Sections {
+		if err := emitSectionValidator(b, sec, sec.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
 
 	// Validate function
 	p(`// Validate checks that d conforms to the schema version and required fields.
@@ -626,86 +681,117 @@ func Validate(d *%s.Document, strict bool) error {
 	if d == nil {
 		return fmt.Errorf("nil document")
 	}
+	if d.Version < 0 {
+		return &%s.ConfigError{Stage: %s.StageValidate, Source: d.HeaderSpan, Err: fmt.Errorf("invalid configuration version")}
+	}
 	if d.Version > SchemaVersion {
-		return fmt.Errorf("configuration version %%d is newer than supported version %%d", d.Version, SchemaVersion)
+		return &%s.ConfigError{Stage: %s.StageValidate, Source: d.HeaderSpan, Err: fmt.Errorf("configuration version %%d is newer than supported version %%d", d.Version, SchemaVersion)}
 	}
-`, rtAlias)
+`, rtAlias, rtAlias, rtAlias, rtAlias, rtAlias)
 
-	for _, sec := range s.Sections {
-		hasRequired := false
-		for _, f := range sec.Fields {
-			if f.Required {
-				hasRequired = true
-				break
-			}
-		}
-		if !hasRequired {
-			continue
-		}
-		if sec.Repeated {
-			p(`	for _, s := range d.Sections {
-		if !strings.HasPrefix(s.Name, %q) {
-			continue
-		}
-`, sec.Name+" ")
-			for _, f := range sec.Fields {
-				if f.Required {
-					p(`		if e, _, ok := s.Entry(%q); !ok || e.Value == nil {
-			return fmt.Errorf("missing required field %%s.%%s", s.Name, %q)
-		}
-`, f.Key, f.Key)
-				}
-			}
-			p(`	}
-`)
-		} else {
-			p(`	{
-		s := d.Section(%q)
-		if s == nil {
-			return fmt.Errorf("missing required section %%q", %q)
-		}
-`, sec.Name, sec.Name)
-			for _, f := range sec.Fields {
-				if f.Required {
-					p(`		if e, _, ok := s.Entry(%q); !ok || e.Value == nil {
-			return fmt.Errorf("missing required field %%s.%%s", %q, %q)
-		}
-`, f.Key, sec.Name, f.Key)
-				}
-			}
-			p(`	}
-`)
-		}
+	if s.Identity != "" {
+		schemaID := strings.TrimSuffix(s.Identity, "-schema")
+		p(`	if d.Identity != %q && d.Identity != %q {
+		return &%s.ConfigError{Stage: %s.StageValidate, Source: d.HeaderSpan, Err: fmt.Errorf("expected config identity %%q, got %%q", %q, d.Identity)}
+	}
+`, schemaID, s.Identity, rtAlias, rtAlias, schemaID)
 	}
 
-	p(`	if strict {
-		for _, s := range d.Sections {
-			switch {
+	p(`	for _, item := range d.Items {
+		entry, ok := item.(%s.Entry)
+		if !ok {
+			continue
+		}
+		if entry.Anonymous {
+			if strict {
+				return &%s.ConfigError{Stage: %s.StageValidate, Source: entry.Span, Err: fmt.Errorf("unexpected anonymous entry at root")}
+			}
+			continue
+		}
+		switch entry.Key {
+`, rtAlias, rtAlias, rtAlias)
+	for _, f := range s.RootFields {
+		if f.RuntimeOnly {
+			p("\t\tcase %q:\n\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: entry.Key, Source: entry.Span, Err: fmt.Errorf(\"field %%q is runtime-only and cannot be set in configuration\", entry.Key)}\n", f.Key, rtAlias, rtAlias)
+		}
+	}
+	p(`		}
+		if strict {
+			switch entry.Key {
 `)
-	for _, sec := range s.Sections {
-		if sec.Repeated {
-			p(`			case strings.HasPrefix(s.Name, %q):
-`, sec.Name+" ")
-		} else {
-			p(`			case s.Name == %q:
-`, sec.Name)
+	for _, f := range s.RootFields {
+		if !f.RuntimeOnly {
+			p("\t\t\tcase %q:\n", f.Key)
 		}
 	}
 	p(`			default:
-				return fmt.Errorf("unknown section %%q", s.Name)
-			}
-			for _, item := range s.Items {
-				if entry, ok := item.(%s.Entry); ok {
-					if _, ok := Field(s.Name, entry.Key); !ok {
-						return fmt.Errorf("unknown field %%q in section %%q", entry.Key, s.Name)
-					}
-				}
+				return &%s.ConfigError{Stage: %s.StageValidate, Path: entry.Key, Source: entry.Span, Err: fmt.Errorf("unknown root field %%q", entry.Key)}
 			}
 		}
 	}
-	return nil
-}
-`, rtAlias)
+`, rtAlias, rtAlias)
+
+	for _, f := range s.RootFields {
+		if f.Required {
+			p(`	if e, _, ok := d.Entry(%q); !ok || e.Value == nil {
+		return &%s.ConfigError{Stage: %s.StageValidate, Path: %q, Source: d.HeaderSpan, Err: fmt.Errorf("missing required root field %%q", %q)}
+	}
+`, f.Key, rtAlias, rtAlias, f.Key, f.Key)
+		}
+	}
+
+	for _, sec := range s.Sections {
+		if !sec.Repeated {
+			p("\tfound_%s := false\n\t_ = found_%s\n", sec.GoName, sec.GoName)
+		}
+	}
+
+	p(`	for _, sNode := range d.Sections {
+		switch {
+`)
+	for _, sec := range s.Sections {
+		if sec.Repeated {
+			p("\t\tcase strings.HasPrefix(sNode.Name, %q):\n", sec.Name+" ")
+			p("\t\t\tident, err := validateRepeatedIdentity(sNode.Name, %q, %q, sNode.Span)\n\t\t\tif err != nil { return err }\n", sec.Name, sec.Name)
+			p("\t\t\tsecPath := %q + \".\" + ident\n", sec.Name)
+			p("\t\t\tif err := validateSection_%s(sNode, secPath, strict); err != nil { return err }\n", sec.GoName)
+
+			p("\t\tcase sNode.Name == %q:\n", sec.Name)
+			p("\t\t\tif !sNode.Brace {\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: %q, Source: sNode.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance\", %q)}\n\t\t\t}\n", rtAlias, rtAlias, sec.Name, sec.Name)
+			p("\t\t\tfor _, item := range sNode.Items {\n\t\t\t\tif entry, ok := item.(%s.Entry); ok {\n\t\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: %q + \".\" + entry.Key, Source: entry.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance before field %%q\", %q, entry.Key)}\n\t\t\t\t}\n\t\t\t}\n", rtAlias, rtAlias, rtAlias, sec.Name, sec.Name)
+			p("\t\t\tif len(sNode.Sections) == 0 {\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: %q, Source: sNode.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance\", %q)}\n\t\t\t}\n", rtAlias, rtAlias, sec.Name, sec.Name)
+			p("\t\t\tfor _, inst := range sNode.Sections {\n")
+			p("\t\t\t\tif inst.Name == \"\" || strings.ContainsAny(inst.Name, \" \\t\") {\n\t\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: %q, Source: inst.Span, Err: fmt.Errorf(\"malformed repeated section identity %%q for %%q\", inst.Name, %q)}\n\t\t\t\t}\n", rtAlias, rtAlias, sec.Name, sec.Name)
+			p("\t\t\t\tsecPath := %q + \".\" + inst.Name\n", sec.Name)
+			p("\t\t\t\tif err := validateSection_%s(inst, secPath, strict); err != nil { return err }\n", sec.GoName)
+			p("\t\t\t}\n")
+		} else {
+			p("\t\tcase sNode.Name == %q:\n", sec.Name)
+			p("\t\t\tfound_%s = true\n", sec.GoName)
+			p("\t\t\tif err := validateSection_%s(sNode, %q, strict); err != nil { return err }\n", sec.GoName, sec.Name)
+			p("\t\tcase strings.HasPrefix(sNode.Name, %q):\n", sec.Name+" ")
+			p("\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: %q, Source: sNode.Span, Err: fmt.Errorf(\"section %%q does not accept a named identity\", %q)}\n", rtAlias, rtAlias, sec.Name, sec.Name)
+		}
+	}
+	p(`		default:
+			if strict {
+				return &%s.ConfigError{Stage: %s.StageValidate, Path: sNode.Name, Source: sNode.Span, Err: fmt.Errorf("unknown section %%q", sNode.Name)}
+			}
+		}
+	}
+`, rtAlias, rtAlias)
+
+	for _, sec := range s.Sections {
+		if !sec.Repeated {
+			if reqRelPath, isReq := sectionRequiresPresence(sec); isReq {
+				p(`	if !found_%s {
+		return &%s.ConfigError{Stage: %s.StageValidate, Path: %q + "." + %q, Source: d.HeaderSpan, Err: fmt.Errorf("missing required section %%q", %q)}
+	}
+`, sec.GoName, rtAlias, rtAlias, sec.Name, reqRelPath, sec.Name)
+			}
+		}
+	}
+	p("\treturn nil\n}\n\n")
 
 	// Inspect functions
 	p(`// Inspect returns a redacted copy of d where sensitive literals and calls are redacted.
@@ -714,17 +800,38 @@ func Inspect(d *%s.Document) *%s.Document {
 		return nil
 	}
 	cloned := d.Clone()
-	for _, s := range cloned.Sections {
-		for i, item := range s.Items {
-			if entry, ok := item.(%s.Entry); ok {
-				if IsSensitive(s.Name, entry.Key) {
-					entry.Value = %s.Literal{Value: "[REDACTED]"}
-					s.Items[i] = entry
-				}
+	for i, item := range cloned.Items {
+		if entry, ok := item.(%s.Entry); ok {
+			if IsSensitive("", entry.Key) {
+				entry.Value = %s.Literal{Value: "[REDACTED]"}
+				cloned.Items[i] = entry
 			}
 		}
 	}
-	return cloned
+`, rtAlias, rtAlias, rtAlias, rtAlias)
+	for _, sec := range s.Sections {
+		if sec.Repeated {
+			p(`	for _, s := range cloned.Sections {
+		if strings.HasPrefix(s.Name, %q) {
+			inspectSection_%s(s)
+		}
+		if s.Name == %q && s.Brace {
+			for _, inst := range s.Sections {
+				inspectSection_%s(inst)
+			}
+		}
+	}
+`, sec.Name+" ", sec.GoName, sec.Name, sec.GoName)
+		} else {
+			p(`	for _, s := range cloned.Sections {
+		if s.Name == %q {
+			inspectSection_%s(s)
+		}
+	}
+`, sec.Name, sec.GoName)
+		}
+	}
+	p(`	return cloned
 }
 
 // InspectString formats the redacted document as a string suitable for logging.
@@ -734,7 +841,13 @@ func InspectString(d *%s.Document) string {
 	}
 	return %s.Format(Inspect(d))
 }
-`, rtAlias, rtAlias, rtAlias, rtAlias, rtAlias, rtAlias)
+
+`, rtAlias, rtAlias)
+	for _, sec := range s.Sections {
+		if err := emitSectionInspector(b, sec, sec.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
 
 	// FieldMeta and metadata queries
 	p(`// FieldMeta describes runtime schema metadata for a configuration field.
@@ -750,40 +863,84 @@ type FieldMeta struct {
 
 // Field looks up field metadata for section and key.
 func Field(section, key string) (FieldMeta, bool) {
-	baseSection := section
-`)
-	for _, sec := range s.Sections {
-		if sec.Repeated {
-			p(`	if strings.HasPrefix(section, %q) {
-		baseSection = %q
-	}
-`, sec.Name+" ", sec.Name)
-		}
-	}
-	p(`	switch baseSection {
-`)
-	for _, sec := range s.Sections {
-		p(`	case %q:
+	if section == "" || section == "." {
 		switch key {
-`, sec.Name)
-		for _, f := range sec.Fields {
-			p(`		case %q:
+`)
+	for _, f := range s.RootFields {
+		p(`		case %q:
 			return FieldMeta{
 				Key: %q,
-				Section: %q,
+				Section: "",
 				Required: %t,
 				Sensitive: %t,
 				InputOnly: %t,
 				Writable: %t,
 				Deprecated: %t,
 			}, true
-`, f.Key, f.Key, sec.Name, f.Required, f.Sensitive, f.InputOnly, !f.InputOnly && !f.RuntimeOnly, f.Deprecated)
-		}
-		p(`		}
+`, f.Key, f.Key, f.Required, f.Sensitive, f.InputOnly, !f.InputOnly && !f.RuntimeOnly, f.Deprecated)
+	}
+	p(`		}
+		return FieldMeta{}, false
+	}
+	baseSection := normalizeSectionMetaPath(section)
+	switch baseSection {
 `)
+	for _, sec := range s.Sections {
+		emitFieldMetaSwitchCases(p, sec, "")
 	}
 	p(`	}
 	return FieldMeta{}, false
+}
+
+func normalizeSectionMetaPath(section string) string {
+	var tokens []string
+	for _, part := range strings.Split(section, ".") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		tokens = append(tokens, strings.Fields(part)...)
+	}
+	if len(tokens) == 0 {
+		return section
+	}
+	canonical := strings.Join(tokens, ".")
+	if isDeclaredSectionPath(canonical) {
+		return canonical
+	}
+`)
+	for _, sec := range s.Sections {
+		if sec.Repeated {
+			p(`	if tokens[0] == %q && len(tokens) >= 2 {
+		if len(tokens) == 2 {
+			return %q
+		}
+		return %q + "." + strings.Join(tokens[2:], ".")
+	}
+`, sec.Name, sec.Name, sec.Name)
+		}
+	}
+	p(`	return canonical
+}
+
+func isDeclaredSectionPath(sectionPath string) bool {
+	switch sectionPath {
+`)
+	var emitDeclaredCases func(secs []m.SectionDefinition, parent string)
+	emitDeclaredCases = func(secs []m.SectionDefinition, parent string) {
+		for _, sec := range secs {
+			full := sec.Name
+			if parent != "" {
+				full = parent + "." + sec.Name
+			}
+			p("\tcase %q:\n\t\treturn true\n", full)
+			emitDeclaredCases(sec.Children, full)
+		}
+	}
+	emitDeclaredCases(s.Sections, "")
+	p(`	default:
+		return false
+	}
 }
 
 func IsSensitive(section, key string) bool {
@@ -865,6 +1022,34 @@ func Sample() *__RT__.Document {
 	}
 `))
 
+	for _, f := range s.RootFields {
+		if f.InputOnly || f.RuntimeOnly || f.Deprecated {
+			continue
+		}
+		for _, doc := range f.Documentation {
+			p(`	d.Items = append(d.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})
+`, rtAlias, rtAlias, doc)
+		}
+		if len(f.Examples) > 0 && !f.Sensitive {
+			p(`	d.Items = append(d.Items, %s.Comment{Kind: %s.DocumentationComment, Text: "Examples (inactive):"})
+`, rtAlias, rtAlias)
+			for _, ex := range f.Examples {
+				p(`	d.Items = append(d.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})
+`, rtAlias, rtAlias, "  "+f.Key+" "+m.FormatExpr(ex))
+			}
+		}
+		if f.Default != nil && !f.Sensitive {
+			ex, err := expressionWithPkg(f.Default, rtAlias)
+			if err != nil {
+				return err
+			}
+			p(`	d.Set(%q, %s)
+`, f.Key, ex)
+		}
+		p(`	d.Items = append(d.Items, %s.Blank{})
+`, rtAlias)
+	}
+
 	for _, sec := range s.Sections {
 		names := []string{sec.Name}
 		if sec.Repeated {
@@ -880,41 +1065,8 @@ func Sample() *__RT__.Document {
 			p(`	{
 		sec := &%s.Section{Name: %q}
 `, rtAlias, name)
-			for _, doc := range sec.Documentation {
-				p(`		sec.Items = append(sec.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})
-`, rtAlias, rtAlias, doc)
-			}
-			if len(sec.Documentation) > 0 {
-				p(`		sec.Items = append(sec.Items, %s.Blank{})
-`, rtAlias)
-			}
-			for _, f := range sec.Fields {
-				if f.InputOnly || f.RuntimeOnly || f.Deprecated {
-					continue
-				}
-				for _, doc := range f.Documentation {
-					p(`		sec.Items = append(sec.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})
-`, rtAlias, rtAlias, doc)
-				}
-				if len(f.Examples) > 0 {
-					p(`		sec.Items = append(sec.Items, %s.Comment{Kind: %s.DocumentationComment, Text: "Examples (inactive):"})
-`, rtAlias, rtAlias)
-					for _, ex := range f.Examples {
-						formatted := m.FormatExpr(ex)
-						p(`		sec.Items = append(sec.Items, %s.Comment{Kind: %s.DocumentationComment, Text: "  " + %q + " " + %q})
-`, rtAlias, rtAlias, f.Key, formatted)
-					}
-				}
-				if f.Default != nil {
-					ex, err := expressionWithPkg(f.Default, rtAlias)
-					if err != nil {
-						return err
-					}
-					p(`		sec.Set(%q, %s)
-`, f.Key, ex)
-				}
-				p(`		sec.Items = append(sec.Items, %s.Blank{})
-`, rtAlias)
+			if err := emitSampleSection(p, sec, "sec", rtAlias); err != nil {
+				return err
 			}
 			if sec.Repeated {
 				p(`		tmp := &%s.Document{}
@@ -941,5 +1093,237 @@ func Sample() *__RT__.Document {
 }
 `)
 
+	return nil
+}
+
+func sectionRequiresPresence(sec m.SectionDefinition) (string, bool) {
+	for _, f := range sec.Fields {
+		if f.Required {
+			return f.Key, true
+		}
+	}
+	for _, ch := range sec.Children {
+		if !ch.Repeated {
+			if sub, ok := sectionRequiresPresence(ch); ok {
+				return ch.Name + "." + sub, true
+			}
+		}
+	}
+	return "", false
+}
+
+func emitSectionEnricher(b *bytes.Buffer, sec m.SectionDefinition, prefix, rtAlias string) error {
+	p := func(f string, a ...any) { fmt.Fprintf(b, f, a...) }
+	p("func enrichSection_%s(s *%s.Section) {\n", prefix, rtAlias)
+	for _, f := range sec.Fields {
+		if f.InputOnly || f.RuntimeOnly || f.Default == nil {
+			continue
+		}
+		ex, err := expressionWithPkg(f.Default, rtAlias)
+		if err != nil {
+			return err
+		}
+		p("\tif _, _, ok := s.Entry(%q); !ok {\n\t\ts.Items = append(s.Items, %s.Entry{Key: %q, Value: %s, Defaulted: true})\n\t}\n", f.Key, rtAlias, f.Key, ex)
+	}
+	for _, child := range sec.Children {
+		childPrefix := prefix + child.GoName
+		if child.Repeated {
+			p("\tfor _, ch := range s.Sections {\n\t\tif strings.HasPrefix(ch.Name, %q) {\n\t\t\tenrichSection_%s(ch)\n\t\t}\n\t}\n", child.Name+" ", childPrefix)
+			p("\tfor _, group := range s.Sections {\n\t\tif group.Name == %q && group.Brace {\n\t\t\tfor _, ch := range group.Sections {\n\t\t\t\tenrichSection_%s(ch)\n\t\t\t}\n\t\t}\n\t}\n", child.Name, childPrefix)
+		} else {
+			p("\tif ch := s.Section(%q); ch != nil {\n\t\tenrichSection_%s(ch)\n\t}\n", child.Name, childPrefix)
+		}
+	}
+	p("}\n\n")
+	for _, child := range sec.Children {
+		if err := emitSectionEnricher(b, child, prefix+child.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func emitSectionValidator(b *bytes.Buffer, sec m.SectionDefinition, prefix, rtAlias string) error {
+	p := func(f string, a ...any) { fmt.Fprintf(b, f, a...) }
+	for _, child := range sec.Children {
+		if err := emitSectionValidator(b, child, prefix+child.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
+	p("func validateSection_%s(sNode *%s.Section, path string, strict bool) error {\n", prefix, rtAlias)
+	p("\tif sNode == nil {\n\t\treturn nil\n\t}\n")
+	p("\tfor _, item := range sNode.Items {\n")
+	p("\t\tentry, ok := item.(%s.Entry)\n", rtAlias)
+	p("\t\tif !ok {\n\t\t\tcontinue\n\t\t}\n")
+	p("\t\tif entry.Anonymous {\n")
+	p("\t\t\tif strict {\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path, Source: entry.Span, Err: fmt.Errorf(\"unexpected anonymous entry in section %%q\", path)}\n\t\t\t}\n\t\t\tcontinue\n", rtAlias, rtAlias)
+	p("\t\t}\n")
+	p("\t\tswitch entry.Key {\n")
+	for _, f := range sec.Fields {
+		if f.RuntimeOnly {
+			p("\t\tcase %q:\n\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path + \".\" + entry.Key, Source: entry.Span, Err: fmt.Errorf(\"field %%q is runtime-only and cannot be set in configuration\", entry.Key)}\n", f.Key, rtAlias, rtAlias)
+		}
+	}
+	p("\t\t}\n")
+	p("\t\tif strict {\n\t\t\tswitch entry.Key {\n")
+	for _, f := range sec.Fields {
+		if !f.RuntimeOnly {
+			p("\t\t\tcase %q:\n", f.Key)
+		}
+	}
+	p("\t\t\tdefault:\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path + \".\" + entry.Key, Source: entry.Span, Err: fmt.Errorf(\"unknown field %%q in section %%q\", entry.Key, path)}\n\t\t\t}\n\t\t}\n", rtAlias, rtAlias)
+	p("\t}\n")
+
+	for _, f := range sec.Fields {
+		if f.Required {
+			p("\tif e, _, ok := sNode.Entry(%q); !ok || e.Value == nil {\n\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path + \".\" + %q, Source: sNode.Span, Err: fmt.Errorf(\"missing required field %%q\", path + \".\" + %q)}\n\t}\n",
+				f.Key, rtAlias, rtAlias, f.Key, f.Key)
+		}
+	}
+
+	for _, child := range sec.Children {
+		if !child.Repeated {
+			p("\tfound_%s := false\n\t_ = found_%s\n", prefix+child.GoName, prefix+child.GoName)
+		}
+	}
+
+	p("\tfor _, childSec := range sNode.Sections {\n\t\tswitch {\n")
+	for _, child := range sec.Children {
+		childPrefix := prefix + child.GoName
+		if child.Repeated {
+			p("\t\tcase strings.HasPrefix(childSec.Name, %q):\n", child.Name+" ")
+			p("\t\t\tident, err := validateRepeatedIdentity(childSec.Name, %q, path+\".\"+%q, childSec.Span)\n\t\t\tif err != nil { return err }\n", child.Name, child.Name)
+			p("\t\t\tchildPath := path + \".\" + %q + \".\" + ident\n", child.Name)
+			p("\t\t\tif err := validateSection_%s(childSec, childPath, strict); err != nil { return err }\n", childPrefix)
+
+			p("\t\tcase childSec.Name == %q:\n", child.Name)
+			p("\t\t\tif !childSec.Brace {\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path+\".\"+%q, Source: childSec.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance\", %q)}\n\t\t\t}\n", rtAlias, rtAlias, child.Name, child.Name)
+			p("\t\t\tfor _, item := range childSec.Items {\n\t\t\t\tif entry, ok := item.(%s.Entry); ok {\n\t\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path + \".\" + %q + \".\" + entry.Key, Source: entry.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance before field %%q\", %q, entry.Key)}\n\t\t\t\t}\n\t\t\t}\n", rtAlias, rtAlias, rtAlias, child.Name, child.Name)
+			p("\t\t\tif len(childSec.Sections) == 0 {\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path+\".\"+%q, Source: childSec.Span, Err: fmt.Errorf(\"repeated section %%q requires a named instance\", %q)}\n\t\t\t}\n", rtAlias, rtAlias, child.Name, child.Name)
+			p("\t\t\tfor _, inst := range childSec.Sections {\n")
+			p("\t\t\t\tif inst.Name == \"\" || strings.ContainsAny(inst.Name, \" \\t\") {\n\t\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path+\".\"+%q, Source: inst.Span, Err: fmt.Errorf(\"malformed repeated section identity %%q for %%q\", inst.Name, %q)}\n\t\t\t\t}\n", rtAlias, rtAlias, child.Name, child.Name)
+			p("\t\t\t\tchildPath := path + \".\" + %q + \".\" + inst.Name\n", child.Name)
+			p("\t\t\t\tif err := validateSection_%s(inst, childPath, strict); err != nil { return err }\n", childPrefix)
+			p("\t\t\t}\n")
+		} else {
+			p("\t\tcase childSec.Name == %q:\n", child.Name)
+			p("\t\t\tfound_%s = true\n", childPrefix)
+			p("\t\t\tif err := validateSection_%s(childSec, path+\".\"+%q, strict); err != nil { return err }\n", childPrefix, child.Name)
+			p("\t\tcase strings.HasPrefix(childSec.Name, %q):\n", child.Name+" ")
+			p("\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path+\".\"+%q, Source: childSec.Span, Err: fmt.Errorf(\"section %%q does not accept a named identity\", %q)}\n", rtAlias, rtAlias, child.Name, child.Name)
+		}
+	}
+	p("\t\tdefault:\n\t\t\tif strict {\n\t\t\t\tunknownPath := path + \".\" + childSec.Name\n\t\t\t\tif childSec.Name == \"\" { unknownPath = path }\n\t\t\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: unknownPath, Source: childSec.Span, Err: fmt.Errorf(\"unknown section %%q in %%q\", childSec.Name, path)}\n\t\t\t}\n\t\t}\n\t}\n", rtAlias, rtAlias)
+
+	for _, child := range sec.Children {
+		if !child.Repeated {
+			if reqRelPath, isReq := sectionRequiresPresence(child); isReq {
+				childPrefix := prefix + child.GoName
+				p("\tif !found_%s {\n\t\treturn &%s.ConfigError{Stage: %s.StageValidate, Path: path + \".\" + %q + \".\" + %q, Source: sNode.Span, Err: fmt.Errorf(\"missing required section %%q\", %q)}\n\t}\n",
+					childPrefix, rtAlias, rtAlias, child.Name, reqRelPath, child.Name)
+			}
+		}
+	}
+	p("\treturn nil\n}\n\n")
+	return nil
+}
+
+func emitFieldMetaSwitchCases(p func(string, ...any), sec m.SectionDefinition, parent string) {
+	full := sec.Name
+	if parent != "" {
+		full = parent + "." + sec.Name
+	}
+	p("\tcase %q:\n\t\tswitch key {\n", full)
+	for _, f := range sec.Fields {
+		p("\t\tcase %q:\n\t\t\treturn FieldMeta{Key: %q, Section: %q, Required: %t, Sensitive: %t, InputOnly: %t, Writable: %t, Deprecated: %t}, true\n",
+			f.Key, f.Key, full, f.Required, f.Sensitive, f.InputOnly, !f.InputOnly && !f.RuntimeOnly, f.Deprecated)
+	}
+	p("\t\t}\n")
+	for _, ch := range sec.Children {
+		emitFieldMetaSwitchCases(p, ch, full)
+	}
+}
+
+func emitSectionInspector(b *bytes.Buffer, sec m.SectionDefinition, prefix, rtAlias string) error {
+	p := func(f string, a ...any) { fmt.Fprintf(b, f, a...) }
+	p("func inspectSection_%s(s *%s.Section) {\n", prefix, rtAlias)
+	p("\tif s == nil {\n\t\treturn\n\t}\n")
+	for _, f := range sec.Fields {
+		if f.Sensitive {
+			p("\tfor i, item := range s.Items {\n")
+			p("\t\tif entry, ok := item.(%s.Entry); ok && entry.Key == %q {\n", rtAlias, f.Key)
+			p("\t\t\tentry.Value = %s.Literal{Value: \"[REDACTED]\"}\n", rtAlias)
+			p("\t\t\ts.Items[i] = entry\n")
+			p("\t\t}\n\t}\n")
+		}
+	}
+	for _, child := range sec.Children {
+		childPrefix := prefix + child.GoName
+		if child.Repeated {
+			p("\tfor _, ch := range s.Sections {\n\t\tif strings.HasPrefix(ch.Name, %q) {\n\t\t\tinspectSection_%s(ch)\n\t\t}\n\t}\n", child.Name+" ", childPrefix)
+			p("\tfor _, group := range s.Sections {\n\t\tif group.Name == %q && group.Brace {\n\t\t\tfor _, ch := range group.Sections {\n\t\t\t\tinspectSection_%s(ch)\n\t\t\t}\n\t\t}\n\t}\n", child.Name, childPrefix)
+		} else {
+			p("\tfor _, ch := range s.Sections {\n\t\tif ch.Name == %q {\n\t\t\tinspectSection_%s(ch)\n\t\t}\n\t}\n", child.Name, childPrefix)
+		}
+	}
+	p("}\n\n")
+	for _, child := range sec.Children {
+		if err := emitSectionInspector(b, child, prefix+child.GoName, rtAlias); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func emitSampleSection(p func(string, ...any), sec m.SectionDefinition, secVar, rtAlias string) error {
+	for _, doc := range sec.Documentation {
+		p("\t\t%s.Items = append(%s.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})\n", secVar, secVar, rtAlias, rtAlias, doc)
+	}
+	if len(sec.Documentation) > 0 {
+		p("\t\t%s.Items = append(%s.Items, %s.Blank{})\n", secVar, secVar, rtAlias)
+	}
+	for _, f := range sec.Fields {
+		if f.InputOnly || f.RuntimeOnly || f.Deprecated {
+			continue
+		}
+		for _, doc := range f.Documentation {
+			p("\t\t%s.Items = append(%s.Items, %s.Comment{Kind: %s.DocumentationComment, Text: %q})\n", secVar, secVar, rtAlias, rtAlias, doc)
+		}
+		if len(f.Examples) > 0 && !f.Sensitive {
+			p("\t\t%s.Items = append(%s.Items, %s.Comment{Kind: %s.DocumentationComment, Text: \"Examples (inactive):\"})\n", secVar, secVar, rtAlias, rtAlias)
+			for _, ex := range f.Examples {
+				formatted := m.FormatExpr(ex)
+				p("\t\t%s.Items = append(%s.Items, %s.Comment{Kind: %s.DocumentationComment, Text: \"  \" + %q + \" \" + %q})\n", secVar, secVar, rtAlias, rtAlias, f.Key, formatted)
+			}
+		}
+		if f.Default != nil && !f.Sensitive {
+			ex, err := expressionWithPkg(f.Default, rtAlias)
+			if err != nil {
+				return err
+			}
+			p("\t\t%s.Set(%q, %s)\n", secVar, f.Key, ex)
+		}
+		p("\t\t%s.Items = append(%s.Items, %s.Blank{})\n", secVar, secVar, rtAlias)
+	}
+	for _, child := range sec.Children {
+		names := []string{child.Name}
+		if child.Repeated {
+			names = nil
+			for _, exName := range child.ExampleNames {
+				names = append(names, child.Name+" "+exName)
+			}
+			if len(names) == 0 {
+				names = append(names, child.Name+" default")
+			}
+		}
+		for _, name := range names {
+			childVar := "ch_" + child.GoName
+			p("\t\t{\n\t\t\t%s := &%s.Section{Name: %q}\n", childVar, rtAlias, name)
+			if err := emitSampleSection(p, child, childVar, rtAlias); err != nil {
+				return err
+			}
+			p("\t\t\t%s.AddSection(%s)\n\t\t\t%s.Items = append(%s.Items, %s.Blank{})\n\t\t}\n", secVar, childVar, secVar, secVar, rtAlias)
+		}
+	}
 	return nil
 }
