@@ -84,7 +84,10 @@ func CanonicalType(elemType string, kind CollectionKind) string {
 // the generated struct but cannot be configured through the document.
 type Field struct {
 	Key, GoName, GoType string
-	Default             Expr
+	// Parser names an optional application-owned expression parser registered
+	// explicitly via generated typed options (not runtime reflection or plugins).
+	Parser  string
+	Default Expr
 	// Examples are documentation only: never defaults or runtime inputs.
 	Examples                                     []Expr
 	Documentation                                []string

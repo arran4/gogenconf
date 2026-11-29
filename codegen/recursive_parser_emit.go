@@ -183,6 +183,7 @@ func (sp *schemaParserGen) emitFieldScalarAndKeyHelpers(b *bytes.Buffer, sid str
 		}
 		p("func decodeMapKey_%s_%d(rt *schemaComposeCtx, rawKey string, path string, sp %sSpan) (%s, error) {\n", sid, idx, sp.rt(), keyGo)
 		if kp != nil {
+			p("\tvar zeroKey %s\n\tif len(rawKey) > 65536 {\n\t\treturn zeroKey, rt.errAt(%sStageConvert, path, sp, false, fmt.Errorf(\"custom expression exceeds 65536 bytes\"))\n\t}\n", keyGo, sp.rt())
 			fn := sp.mg.qualifyFuncRef(kp.ImportPath, kp.FuncName, kp.FuncRef)
 			if kp.ReturnsError {
 				p("\tk, err := %s(rawKey)\n\tif err != nil {\n\t\treturn k, rt.errAt(%sStageConvert, path, sp, false, err)\n\t}\n\treturn k, nil\n}\n\n", fn, sp.rt())
@@ -265,6 +266,7 @@ func (sp *schemaParserGen) emitExprDecodeBody(b *bytes.Buffer, targetGoType stri
 	p("%sif !sp.IsZero() {\n%s\tlit.Span = sp\n%s}\n", ind, ind, ind)
 
 	if parserSpec != nil {
+		p("%sif len(lit.Value) > 65536 {\n%s\treturn zero, rt.errAt(%sStageConvert, path, lit.Span, sensitive, fmt.Errorf(\"custom expression exceeds 65536 bytes\"))\n%s}\n", ind, ind, sp.rt(), ind)
 		fn := sp.mg.qualifyFuncRef(parserSpec.ImportPath, parserSpec.FuncName, parserSpec.FuncRef)
 		if parserSpec.ReturnsError {
 			p("%sparsed, perr := %s(lit.Value)\n", ind, fn)
