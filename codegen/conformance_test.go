@@ -362,7 +362,7 @@ func TestConformanceMutationSyntax(t *testing.T) {
 	inputs := []string{
 		`config for lxa version 1
 
-project[~] lxa {
+project lxa[~] {
     build {
         target[=] ./cmd/lxa
     }
@@ -370,15 +370,17 @@ project[~] lxa {
     deprecated[-]
 }
 `,
-		`config for lxa version 1
+		`config for app version 1
 
-[~] project lxa {
-    build {
-        [=] target ./cmd/lxa
-    }
-    [+] arch "riscv64"
-    [-] deprecated
+services[?role="backend"][~*] {
+    enabled false
 }
+
+services web[?role="frontend"][+~] {
+    enabled false
+}
+
+services web[-]
 `,
 		`config_version 1
 
@@ -418,6 +420,22 @@ server[=] {
 
 		if gogenconf.Format(canonRT) != rf.Format(genRT) {
 			t.Fatalf("case %d: roundtrip formatted output divergence", i)
+		}
+	}
+
+	// Superseded ancestor/prefix/query-only syntax must fail identically in both.
+	rejected := []string{
+		"config for lxa version 1\nproject[~] lxa {\n}\n",
+		"config for lxa version 1\n[~] project lxa {\n}\n",
+		"config for app version 1\njobs[?command=\"sync\"] {\n    retries 5\n}\n",
+		"config for app version 1\nservices[~*][?role=\"backend\"] {\n}\n",
+	}
+	for _, bad := range rejected {
+		if _, err := gogenconf.ParseNamed(strings.NewReader(bad), "bad.conf"); err == nil {
+			t.Fatalf("canonical parser accepted rejected syntax: %s", bad)
+		}
+		if _, err := rf.ParseNamed(strings.NewReader(bad), "bad.conf"); err == nil {
+			t.Fatalf("runtime parser accepted rejected syntax: %s", bad)
 		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/arran4/gogenconf"
+	"github.com/arran4/gogenconf/internal/nativeconfig"
 )
 
 func TestParseNestedSections(t *testing.T) {
@@ -450,21 +451,15 @@ func TestMalformedBracesQuotesAndNesting(t *testing.T) {
 }
 
 func TestDeclarationAttachedMutationSyntax(t *testing.T) {
-	// Canonical declaration-attached mutation syntax per Issue #25:
-	// - project[~] lxa { ... }
-	// - target[=] ./cmd/lxa
-	// - arch[+] [ "riscv64" ]
-	// - deprecated_field[-]
 	canonicalInput := `config for lxa version 1
 
-project[~] lxa {
+project lxa[~] {
     build {
         target[=] ./cmd/lxa
     }
     arch[+] "riscv64"
     deprecated[-]
 }
-
 `
 
 	doc, err := gogenconf.ParseNamed(strings.NewReader(canonicalInput), "test_canonical.conf")
@@ -472,8 +467,6 @@ project[~] lxa {
 		t.Fatalf("failed to parse canonical attached mutation syntax: %v", err)
 	}
 
-	// A compact declaration path targets its leaf. `project[~] lxa` must
-	// mutate lxa, not the project namespace and its sibling declarations.
 	proj := doc.Section("project")
 	if proj == nil {
 		t.Fatal("expected section 'project'")
@@ -482,7 +475,6 @@ project[~] lxa {
 		t.Fatalf("expected project namespace to remain unmodified, got %v", proj.Mutation)
 	}
 
-	// Verify lxa section inside project
 	lxa := proj.Section("lxa")
 	if lxa == nil {
 		t.Fatal("expected section 'lxa' inside 'project'")
@@ -491,7 +483,6 @@ project[~] lxa {
 		t.Fatalf("expected lxa mutation to be MutationMutate ([~]), got %v", lxa.Mutation)
 	}
 
-	// Verify target entry mutation
 	build := lxa.Section("build")
 	if build == nil {
 		t.Fatal("expected section 'build' inside 'lxa'")
@@ -504,7 +495,6 @@ project[~] lxa {
 		t.Fatalf("expected target mutation to be MutationReplace ([=]), got %v", targetEntry.Mutation)
 	}
 
-	// Verify arch entry mutation
 	archEntry, _, ok := lxa.Entry("arch")
 	if !ok {
 		t.Fatal("expected entry 'arch' in 'lxa'")
@@ -513,68 +503,25 @@ project[~] lxa {
 		t.Fatalf("expected arch mutation to be MutationAdd ([+]), got %v", archEntry.Mutation)
 	}
 
-	// Verify deprecated entry mutation
 	depEntry, _, ok := lxa.Entry("deprecated")
 	if !ok {
 		t.Fatal("expected entry 'deprecated' in 'lxa'")
 	}
-	if depEntry.Mutation != gogenconf.MutationDelete {
-		t.Fatalf("expected deprecated mutation to be MutationDelete ([-]), got %v", depEntry.Mutation)
+	if depEntry.Mutation != gogenconf.MutationDelete || !depEntry.Bodyless {
+		t.Fatalf("expected deprecated bodyless delete, got mut=%v bodyless=%v", depEntry.Mutation, depEntry.Bodyless)
 	}
 	if depEntry.Value != nil {
 		t.Fatalf("expected deprecated entry value to be nil, got %v", depEntry.Value)
 	}
 
-	// Verify alternative prefix notation produces equivalent AST
-	prefixInput := `config for lxa version 1
-
-[~] project lxa {
-    build {
-        [=] target ./cmd/lxa
-    }
-    [+] arch "riscv64"
-    [-] deprecated
-}
-`
-	prefixDoc, err := gogenconf.ParseNamed(strings.NewReader(prefixInput), "test_prefix.conf")
-	if err != nil {
-		t.Fatalf("failed to parse prefix mutation syntax: %v", err)
+	formatted := gogenconf.Format(doc)
+	for _, want := range []string{"lxa[~] {", "target[=] ./cmd/lxa", "arch[+] riscv64", "deprecated[-]"} {
+		if !strings.Contains(formatted, want) {
+			t.Errorf("expected formatted output to contain %q, got:\n%s", want, formatted)
+		}
 	}
 
-	prefixProj := prefixDoc.Section("project")
-	if prefixProj == nil || prefixProj.Mutation != gogenconf.MutationNone {
-		t.Fatalf("expected prefix doc project namespace to remain unmodified, got %v", prefixProj)
-	}
-	if prefixLXA := prefixProj.Section("lxa"); prefixLXA == nil || prefixLXA.Mutation != gogenconf.MutationMutate {
-		t.Fatalf("expected prefix doc lxa mutation MutationMutate, got %v", prefixLXA)
-	}
-	prefixTarget, _, _ := prefixDoc.SectionPath("project", "lxa", "build").Entry("target")
-	if prefixTarget.Mutation != gogenconf.MutationReplace {
-		t.Fatalf("expected prefix doc target mutation MutationReplace, got %v", prefixTarget.Mutation)
-	}
-	prefixArch, _, _ := prefixDoc.SectionPath("project", "lxa").Entry("arch")
-	if prefixArch.Mutation != gogenconf.MutationAdd {
-		t.Fatalf("expected prefix doc arch mutation MutationAdd, got %v", prefixArch.Mutation)
-	}
-	prefixDep, _, _ := prefixDoc.SectionPath("project", "lxa").Entry("deprecated")
-	if prefixDep.Mutation != gogenconf.MutationDelete {
-		t.Fatalf("expected prefix doc deprecated mutation MutationDelete, got %v", prefixDep.Mutation)
-	}
-
-	// Verify format canonicalization: prefix notation formats as canonical declaration-attached syntax
-	formattedFromPrefix := gogenconf.Format(prefixDoc)
-	if !strings.Contains(formattedFromPrefix, "lxa[~] {") {
-		t.Errorf("expected formatted output to retain leaf mutation, got:\n%s", formattedFromPrefix)
-	}
-	if !strings.Contains(formattedFromPrefix, "target[=] ./cmd/lxa") {
-		t.Errorf("expected formatted output to contain canonical 'target[=] ./cmd/lxa', got:\n%s", formattedFromPrefix)
-	}
-	if !strings.Contains(formattedFromPrefix, "deprecated[-]") {
-		t.Errorf("expected formatted output to contain canonical 'deprecated[-]', got:\n%s", formattedFromPrefix)
-	}
-
-	// Round-trip re-parse formatted output
-	docRoundTrip, err := gogenconf.ParseNamed(strings.NewReader(formattedFromPrefix), "roundtrip.conf")
+	docRoundTrip, err := gogenconf.ParseNamed(strings.NewReader(formatted), "roundtrip.conf")
 	if err != nil {
 		t.Fatalf("failed to re-parse formatted output: %v", err)
 	}
@@ -582,15 +529,179 @@ project[~] lxa {
 	if rtProj == nil || rtProj.Section("lxa") == nil || rtProj.Section("lxa").Mutation != gogenconf.MutationMutate {
 		t.Fatalf("roundtrip mutation mismatch on lxa: got %v", rtProj)
 	}
+
+	rtDoc, err := nativeconfig.ParseNamed(strings.NewReader(canonicalInput), "test_canonical.conf")
+	if err != nil {
+		t.Fatalf("nativeconfig ParseNamed failed: %v", err)
+	}
+	if nativeconfig.Format(rtDoc) != formatted {
+		t.Fatalf("runtime Format mismatch:\ngot:\n%s\nwant:\n%s", nativeconfig.Format(rtDoc), formatted)
+	}
 }
 
-func TestParseEmptyCompactBraceDeclaration(t *testing.T) {
-	doc, err := gogenconf.ParseNamed(strings.NewReader("config for go2gentoo version 1\n\nproject[-] lxa {}\n"), "delete.conf")
+func TestAcceptedMutationPredicatesQualifiersAndWhitespacePaths(t *testing.T) {
+	input := `config for app version 1
+
+services web[~] {
+    enabled false
+}
+
+services web port[=] 9090
+
+services newservice[+] {
+    enabled true
+}
+
+services[?role="backend"][~*] {
+    enabled false
+}
+
+services web[?role="frontend"][+~] {
+    enabled false
+}
+
+services web[?role="frontend"][+=] {
+    enabled true
+}
+
+services[?or[?role="backend"][?![?enabled=false]]][-*]
+
+mirrors[+] https://c.example.test/
+
+jobs[?policy[?id="1"].role="backend"][~] {
+    retries 5
+}
+
+tags[?=deprecated][-]
+
+MySQL:database {
+    host localhost
+    port 3306
+}
+
+MySQL:database host db.example.test
+
+SQLite:database[=] {
+    path ./database.db
+}
+
+rules {
+    Regex: {
+        pattern ` + "`^/api/`" + `
+    }
+    Size: {
+        minimum 10485760
+    }
+}
+
+services web[-]
+
+mirrors {}
+`
+
+	doc, err := gogenconf.ParseNamed(strings.NewReader(input), "mutations.ggc")
 	if err != nil {
-		t.Fatalf("parse empty compact declaration: %v", err)
+		t.Fatalf("ParseNamed failed: %v", err)
 	}
-	project := doc.Section("project")
-	if project == nil || project.Section("lxa") == nil || project.Section("lxa").Mutation != gogenconf.MutationDelete {
-		t.Fatalf("empty compact declaration did not target lxa deletion: %#v", project)
+
+	formatted := gogenconf.Format(doc)
+	reparsed, err := gogenconf.ParseNamed(strings.NewReader(formatted), "roundtrip.ggc")
+	if err != nil {
+		t.Fatalf("round-trip ParseNamed failed: %v\nformatted:\n%s", err, formatted)
+	}
+	if gogenconf.Format(reparsed) != formatted {
+		t.Fatalf("non-idempotent Format:\nfirst:\n%s\nsecond:\n%s", formatted, gogenconf.Format(reparsed))
+	}
+
+	// Verify runtime parser and formatter parity
+	rtDoc, err := nativeconfig.ParseNamed(strings.NewReader(input), "mutations.ggc")
+	if err != nil {
+		t.Fatalf("nativeconfig.ParseNamed failed: %v", err)
+	}
+	if nativeconfig.Format(rtDoc) != formatted {
+		t.Fatalf("runtime format mismatch:\ngot:\n%s\nwant:\n%s", nativeconfig.Format(rtDoc), formatted)
+	}
+
+	// Verify MySQL:database host db.example.test preserved tokens & path
+	var foundHostEntry bool
+	for _, item := range doc.Items {
+		if e, ok := item.(gogenconf.Entry); ok && e.Key == "host" && e.TypeQualifier == "" && len(e.Path) == 2 {
+			if e.Path[0].TypeQualifier == "MySQL" && e.Path[0].Name == "database" && e.Path[1].Name == "host" {
+				foundHostEntry = true
+			}
+		}
+	}
+	if !foundHostEntry {
+		t.Fatalf("expected MySQL:database host entry with Path[0].TypeQualifier=MySQL")
+	}
+
+	// Verify mirrors {} preserved EmptyBrace
+	mirrorsSec := doc.Section("mirrors")
+	if mirrorsSec == nil || !mirrorsSec.EmptyBrace {
+		t.Fatalf("expected mirrors section with EmptyBrace=true, got %#v", mirrorsSec)
+	}
+}
+
+func TestMultilineBacktickColumnZeroInsideNestedBraceBlock(t *testing.T) {
+	input := "config for app version 1\n\nservices web {\n    banner `\n        line one\n        line two\n`\n    enabled true\n}\n"
+	doc, err := gogenconf.ParseNamed(strings.NewReader(input), "nested_bt.ggc")
+	if err != nil {
+		t.Fatalf("ParseNamed failed: %v", err)
+	}
+	val := doc.PathValue("services", "web", "banner")
+	lit, ok := val.(gogenconf.Literal)
+	if !ok {
+		t.Fatalf("expected Literal, got %T", val)
+	}
+	want := "        line one\n        line two\n"
+	if lit.Value != want {
+		t.Fatalf("got %q, want %q", lit.Value, want)
+	}
+	if enabled := doc.PathValue("services", "web", "enabled"); enabled != (gogenconf.Literal{Value: "true", Span: enabled.(gogenconf.Literal).Span}) {
+		t.Fatalf("expected enabled true after multiline backtick, got %#v", enabled)
+	}
+}
+
+func TestRejectedInvalidGrammarAndOperatorCombinations(t *testing.T) {
+	rejected := []struct {
+		name string
+		src  string
+	}{
+		{"ancestor_mutation_block", "config for app version 1\nservices[~] web {\n    enabled false\n}\n"},
+		{"ancestor_mutation_project_lxa", "config for app version 1\nproject[~] lxa {\n}\n"},
+		{"prefix_mutation_block", "config for app version 1\n[~] project lxa {\n}\n"},
+		{"prefix_mutation_entry", "config for app version 1\n[+] arch riscv64\n"},
+		{"infix_space_operator", "config for app version 1\ntarget [=] ./cmd/lxa\n"},
+		{"operation_before_query_attached", "config for app version 1\nservices[~*][?role=\"backend\"] {\n    enabled false\n}\n"},
+		{"operation_before_query_separated", "config for app version 1\nservices[~*] [?role=\"backend\"] {\n    enabled false\n}\n"},
+		{"multiple_mutation_operators", "config for app version 1\nservices web[+][~] {\n    enabled false\n}\n"},
+		{"intermediate_path_selector_block", "config for app version 1\njobs[?command=\"sync\"] retries {\n    value 5\n}\n"},
+		{"intermediate_path_selector_entry", "config for app version 1\njobs[?command=\"sync\"] retries[=] 5\n"},
+		{"query_only_payload_block", "config for app version 1\njobs[?command=\"sync\"] {\n    retries 5\n}\n"},
+		{"query_only_entry", "config for app version 1\njobs[?command=\"sync\"] 5\n"},
+		{"css_child_operator_block", "config for app version 1\nservices > web {\n    enabled false\n}\n"},
+		{"css_child_operator_entry", "config for app version 1\nservices > web port 8080\n"},
+		{"delete_with_block_body", "config for app version 1\nservices web[-] {\n}\n"},
+		{"delete_with_payload_value", "config for app version 1\nservices web[-] extra\n"},
+		{"question_outside_brackets", "config for app version 1\nservices ?[role=\"backend\"][~] {\n}\n"},
+		{"reserved_copy_operator", "config for app version 1\nservices web[~+] {\n}\n"},
+		{"unsupported_double_equals_op", "config for app version 1\nservices web[==] {\n}\n"},
+		{"unsupported_double_tilde_op", "config for app version 1\nservices web[~~] {\n}\n"},
+		{"unsupported_double_plus_op", "config for app version 1\nservices web[++] {\n}\n"},
+		{"reserved_reduction_op", "config for app version 1\nservices[>] {\n}\n"},
+		{"unsupported_starred_upsert", "config for app version 1\nservices[+=*] {\n}\n"},
+		{"positional_hash_selector", "config for app version 1\njobs[?#1][~] {\n    retries 2\n}\n"},
+		{"ancestor_mutation_on_line", "config for app version 1\nservices[~] web port 8080\n"},
+	}
+
+	for _, tc := range rejected {
+		t.Run(tc.name, func(t *testing.T) {
+			if doc, err := gogenconf.ParseNamed(strings.NewReader(tc.src), tc.name+".ggc"); err == nil {
+				t.Fatalf("canonical parser unexpectedly accepted %s:\n%s\nAST: %#v", tc.name, tc.src, doc)
+			}
+			if _, err := nativeconfig.ParseNamed(strings.NewReader(tc.src), tc.name+".ggc"); err == nil {
+				t.Fatalf("runtime parser unexpectedly accepted %s:\n%s", tc.name, tc.src)
+			}
+		})
 	}
 }

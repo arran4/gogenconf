@@ -9,6 +9,91 @@ import (
 	"unicode"
 )
 
+// FormatPredicates renders a predicate chain into canonical bracket notation.
+func FormatPredicates(ps []Predicate) string {
+	if len(ps) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, p := range ps {
+		b.WriteString(FormatPredicate(p))
+	}
+	return b.String()
+}
+
+// FormatPredicate renders a single predicate in canonical bracket notation.
+func FormatPredicate(p Predicate) string {
+	switch v := p.(type) {
+	case FieldPredicate:
+		var b strings.Builder
+		b.WriteString("[?")
+		for i, st := range v.Steps {
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(st.Field)
+			b.WriteString(FormatPredicates(st.Predicates))
+		}
+		b.WriteByte('=')
+		b.WriteString(FormatExpr(v.Value))
+		b.WriteByte(']')
+		return b.String()
+	case *FieldPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case SelfValuePredicate:
+		return "[?=" + FormatExpr(v.Value) + "]"
+	case *SelfValuePredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case AndPredicate:
+		return FormatPredicates(v.Items)
+	case *AndPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicates(v.Items)
+	case OrPredicate:
+		return "[?or" + FormatPredicates(v.Items) + "]"
+	case *OrPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	case NotPredicate:
+		return "[?!" + FormatPredicate(v.Inner) + "]"
+	case *NotPredicate:
+		if v == nil {
+			return ""
+		}
+		return FormatPredicate(*v)
+	default:
+		return ""
+	}
+}
+
+func formatPathSegment(seg PathSegment) string {
+	var b strings.Builder
+	if seg.TypeQualifier != "" {
+		b.WriteString(seg.TypeQualifier)
+		b.WriteByte(':')
+	}
+	if seg.Name != "" {
+		if seg.Quoted || needsQuote(seg.Name) {
+			b.WriteString(strconv.Quote(seg.Name))
+		} else {
+			b.WriteString(seg.Name)
+		}
+	}
+	b.WriteString(FormatPredicates(seg.Predicates))
+	b.WriteString(seg.Mutation.String())
+	return b.String()
+}
+
 // Format never resolves values and retains the position of every root item,
 // including comments between sections and trailing comments.
 func Format(d *Document) string {
@@ -30,21 +115,26 @@ func Format(d *Document) string {
 					fmt.Fprintf(&b, "config_version %d\n", d.Version)
 				}
 			case *Section:
-				mutStr := ""
-				if v.Mutation != MutationNone {
-					mutStr = v.Mutation.String()
-				}
+				header := formatPathSegment(PathSegment{
+					TypeQualifier: v.TypeQualifier,
+					Name:          v.Name,
+					Quoted:        v.Quoted,
+					Predicates:    v.Predicates,
+					Mutation:      v.Mutation,
+				})
 				if v.Brace {
-					if v.Name == "" {
-						if mutStr != "" {
-							fmt.Fprintf(&b, "%s%s {\n", indent, mutStr)
+					if v.EmptyBrace && len(v.Items) == 0 && len(v.Sections) == 0 {
+						if header == "" {
+							fmt.Fprintf(&b, "%s{}\n", indent)
 						} else {
-							fmt.Fprintf(&b, "%s{\n", indent)
+							fmt.Fprintf(&b, "%s%s {}\n", indent, header)
 						}
-					} else if needsQuote(v.Name) {
-						fmt.Fprintf(&b, "%s%s%s {\n", indent, strconv.Quote(v.Name), mutStr)
+						continue
+					}
+					if header == "" {
+						fmt.Fprintf(&b, "%s{\n", indent)
 					} else {
-						fmt.Fprintf(&b, "%s%s%s {\n", indent, v.Name, mutStr)
+						fmt.Fprintf(&b, "%s%s {\n", indent, header)
 					}
 					subSections := false
 					for _, i := range v.Items {
@@ -61,6 +151,7 @@ func Format(d *Document) string {
 					}
 					fmt.Fprintf(&b, "%s}\n", indent)
 				} else {
+					mutStr := v.Mutation.String()
 					if mutStr != "" {
 						fmt.Fprintf(&b, "%ssection%s %s\n", indent, mutStr, v.Name)
 					} else {
@@ -82,14 +173,33 @@ func Format(d *Document) string {
 					fmt.Fprintf(&b, "%send\n", indent)
 				}
 			case Entry:
-				mutStr := ""
-				if v.Mutation != MutationNone {
-					mutStr = v.Mutation.String()
+				if v.Anonymous {
+					if v.TypeQualifier != "" {
+						fmt.Fprintf(&b, "%s%s: %s\n", indent, v.TypeQualifier, FormatExpr(v.Value))
+					} else {
+						fmt.Fprintf(&b, "%s%s\n", indent, FormatExpr(v.Value))
+					}
+					continue
 				}
-				if v.Value == nil {
-					fmt.Fprintf(&b, "%s%s%s\n", indent, v.Key, mutStr)
+				var head string
+				if len(v.Path) > 0 {
+					parts := make([]string, len(v.Path))
+					for i, seg := range v.Path {
+						parts[i] = formatPathSegment(seg)
+					}
+					head = strings.Join(parts, " ")
 				} else {
-					fmt.Fprintf(&b, "%s%s%s %s\n", indent, v.Key, mutStr, FormatExpr(v.Value))
+					head = formatPathSegment(PathSegment{
+						TypeQualifier: v.TypeQualifier,
+						Name:          v.Key,
+						Predicates:    v.Predicates,
+						Mutation:      v.Mutation,
+					})
+				}
+				if v.Bodyless || v.Value == nil {
+					fmt.Fprintf(&b, "%s%s\n", indent, head)
+				} else {
+					fmt.Fprintf(&b, "%s%s %s\n", indent, head, FormatExpr(v.Value))
 				}
 			case Comment:
 				marker := "#"
