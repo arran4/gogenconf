@@ -2,6 +2,7 @@ package gogenconf
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -15,12 +16,13 @@ const (
 	ConstraintKindAllowedStrings ConstraintKind = "allowed_strings"
 	ConstraintKindDeniedStrings  ConstraintKind = "denied_strings"
 	ConstraintKindSystemOnly     ConstraintKind = "system_only"
+	ConstraintKindRequired       ConstraintKind = "required"
 )
 
 // Constraint represents an immutable boundary enforced across composition layers.
 type Constraint struct {
 	Path       string         // e.g. "service.max_parallel" or "service.storage.path"
-	Kind       ConstraintKind // max_int, min_int, allowed_strings, etc.
+	Kind       ConstraintKind // max_int, min_int, allowed_strings, denied_strings, system_only, required
 	IntValue   int64          // numeric threshold
 	StringList []string       // allowed/denied strings
 	EnforcedBy string         // identity of trusted layer or policy authority
@@ -67,10 +69,11 @@ func (p *PolicyEnvelope) RequireMinInt(path string, minVal int64, enforcedBy str
 
 // RequireAllowedStrings restricts a scalar string or list of strings to an allowed whitelist.
 func (p *PolicyEnvelope) RequireAllowedStrings(path string, allowed []string, enforcedBy string) {
+	copied := append([]string(nil), allowed...)
 	p.Constraints = append(p.Constraints, Constraint{
 		Path:       path,
 		Kind:       ConstraintKindAllowedStrings,
-		StringList: allowed,
+		StringList: copied,
 		EnforcedBy: enforcedBy,
 		Sensitive:  p.SensitivePaths[path],
 	})
@@ -78,16 +81,27 @@ func (p *PolicyEnvelope) RequireAllowedStrings(path string, allowed []string, en
 
 // RequireDeniedStrings forbids matching strings in a scalar or list.
 func (p *PolicyEnvelope) RequireDeniedStrings(path string, denied []string, enforcedBy string) {
+	copied := append([]string(nil), denied...)
 	p.Constraints = append(p.Constraints, Constraint{
 		Path:       path,
 		Kind:       ConstraintKindDeniedStrings,
-		StringList: denied,
+		StringList: copied,
 		EnforcedBy: enforcedBy,
 		Sensitive:  p.SensitivePaths[path],
 	})
 }
 
-// MarkSystemOnly designates a field path as privileged; non-trusted layers must not configure it.
+// RequirePresent requires that a constrained path remains present in the effective configuration.
+func (p *PolicyEnvelope) RequirePresent(path string, enforcedBy string) {
+	p.Constraints = append(p.Constraints, Constraint{
+		Path:       path,
+		Kind:       ConstraintKindRequired,
+		EnforcedBy: enforcedBy,
+		Sensitive:  p.SensitivePaths[path],
+	})
+}
+
+// MarkSystemOnly designates a field path as privileged; non-trusted layers must not configure, replace, or delete it.
 func (p *PolicyEnvelope) MarkSystemOnly(path string, enforcedBy string) {
 	p.SystemOnlyPaths[path] = enforcedBy
 	p.Constraints = append(p.Constraints, Constraint{
@@ -112,27 +126,74 @@ func (p *PolicyEnvelope) AddValidator(v func(effective *Document) error) {
 	p.CustomValidators = append(p.CustomValidators, v)
 }
 
+// Merge accumulates all restrictions from other into p without weakening existing bounds.
+func (p *PolicyEnvelope) Merge(other *PolicyEnvelope) {
+	if p == nil || other == nil {
+		return
+	}
+	for k, v := range other.SensitivePaths {
+		if v {
+			p.MarkSensitive(k)
+		}
+	}
+	sysKeys := make([]string, 0, len(other.SystemOnlyPaths))
+	for k := range other.SystemOnlyPaths {
+		sysKeys = append(sysKeys, k)
+	}
+	sort.Strings(sysKeys)
+	for _, k := range sysKeys {
+		if _, exists := p.SystemOnlyPaths[k]; !exists {
+			p.SystemOnlyPaths[k] = other.SystemOnlyPaths[k]
+		}
+	}
+	for _, c := range other.Constraints {
+		copied := c
+		if c.StringList != nil {
+			copied.StringList = append([]string(nil), c.StringList...)
+		}
+		if p.SensitivePaths[c.Path] {
+			copied.Sensitive = true
+		}
+		p.Constraints = append(p.Constraints, copied)
+	}
+	p.CustomValidators = append(p.CustomValidators, other.CustomValidators...)
+}
+
+// CombinePolicies merges multiple trusted policy envelopes into one combined envelope
+// so every earlier restriction remains enforced regardless of fragment ordering.
+func CombinePolicies(envelopes ...*PolicyEnvelope) *PolicyEnvelope {
+	combined := NewPolicyEnvelope()
+	for _, env := range envelopes {
+		combined.Merge(env)
+	}
+	return combined
+}
+
 // Enforce verifies that the effective document satisfies all policy constraints
-// and that no untrusted layers authored system-only fields.
+// and that no untrusted layers authored, replaced, or deleted system-only or protected paths.
 func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) error {
 	if p == nil || effective == nil {
 		return nil
 	}
 
-	// 1. Check for untrusted layers attempting to configure system-only fields
+	// 1. Check for untrusted layers attempting to configure, replace, or delete system-only fields (deterministic path order).
 	if len(p.SystemOnlyPaths) > 0 {
+		sysPaths := make([]string, 0, len(p.SystemOnlyPaths))
+		for sysPath := range p.SystemOnlyPaths {
+			sysPaths = append(sysPaths, sysPath)
+		}
+		sort.Strings(sysPaths)
 		for _, layer := range layers {
-			if layer.Trusted {
+			if layer.Trusted || layer.Document == nil {
 				continue
 			}
-			// Untrusted layer: inspect all entries to ensure no system-only field was authored
-			for sysPath, enforcedBy := range p.SystemOnlyPaths {
+			for _, sysPath := range sysPaths {
+				enforcedBy := p.SystemOnlyPaths[sysPath]
 				parts := strings.Split(sysPath, ".")
-				val := layer.Document.PathValue(parts...)
-				if val != nil {
-					span := SpanOf(val)
+				if span, touched := docTouchesPath(layer.Document, parts); touched {
 					return &ConfigError{
 						Stage:  StageValidate,
+						Path:   sysPath,
 						Source: span,
 						Err: fmt.Errorf("untrusted layer %q cannot configure system-only field %q (enforced by %s)",
 							layer.Name, sysPath, enforcedBy),
@@ -142,14 +203,28 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 		}
 	}
 
-	// 2. Enforce scalar & collection constraints against the effective document
+	// 2. Enforce scalar & collection constraints against the effective document.
 	for _, c := range p.Constraints {
 		parts := strings.Split(c.Path, ".")
-		val := effective.PathValue(parts...)
-		if val == nil {
-			continue // Omitted fields do not violate bounds unless marked required
+		val, span, present := extractEffectivePathExpr(effective, parts)
+		if !present {
+			if c.Kind == ConstraintKindRequired {
+				return &ConfigError{
+					Stage: StageValidate,
+					Path:  c.Path,
+					Err:   fmt.Errorf("required constrained field %q is missing (enforced by %s)", c.Path, c.EnforcedBy),
+				}
+			}
+			// Fail closed if a trusted layer established a value at c.Path and an untrusted layer deleted/dropped it.
+			if c.Kind != ConstraintKindSystemOnly && trustedSetAndUntrustedRemoved(layers, parts) {
+				return &ConfigError{
+					Stage: StageValidate,
+					Path:  c.Path,
+					Err:   fmt.Errorf("untrusted layer cannot delete or clear trusted constrained field %q (enforced by %s)", c.Path, c.EnforcedBy),
+				}
+			}
+			continue
 		}
-		span := SpanOf(val)
 
 		switch c.Kind {
 		case ConstraintKindMaxInt:
@@ -157,17 +232,19 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			if err != nil {
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err:    fmt.Errorf("invalid integer value for %q: %w", c.Path, err),
 				}
 			}
 			if intVal > c.IntValue {
 				displayVal := strconv.FormatInt(intVal, 10)
-				if c.Sensitive {
+				if c.Sensitive || p.SensitivePaths[c.Path] {
 					displayVal = "[REDACTED]"
 				}
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err: fmt.Errorf("value %s for %q exceeds trusted maximum limit %d (enforced by %s)",
 						displayVal, c.Path, c.IntValue, c.EnforcedBy),
@@ -179,17 +256,19 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			if err != nil {
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err:    fmt.Errorf("invalid integer value for %q: %w", c.Path, err),
 				}
 			}
 			if intVal < c.IntValue {
 				displayVal := strconv.FormatInt(intVal, 10)
-				if c.Sensitive {
+				if c.Sensitive || p.SensitivePaths[c.Path] {
 					displayVal = "[REDACTED]"
 				}
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err: fmt.Errorf("value %s for %q is below trusted minimum limit %d (enforced by %s)",
 						displayVal, c.Path, c.IntValue, c.EnforcedBy),
@@ -201,6 +280,7 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			if err != nil {
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err:    fmt.Errorf("policy constraint %q validation failed: %w", c.Path, err),
 				}
@@ -212,11 +292,12 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			for _, s := range stringsToCheck {
 				if !allowedMap[s] {
 					displayVal := strconv.Quote(s)
-					if c.Sensitive {
+					if c.Sensitive || p.SensitivePaths[c.Path] {
 						displayVal = "[REDACTED]"
 					}
 					return &ConfigError{
 						Stage:  StageValidate,
+						Path:   c.Path,
 						Source: span,
 						Err: fmt.Errorf("value %s for %q is not in trusted allowlist (enforced by %s)",
 							displayVal, c.Path, c.EnforcedBy),
@@ -229,6 +310,7 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			if err != nil {
 				return &ConfigError{
 					Stage:  StageValidate,
+					Path:   c.Path,
 					Source: span,
 					Err:    fmt.Errorf("policy constraint %q validation failed: %w", c.Path, err),
 				}
@@ -240,11 +322,12 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 			for _, s := range stringsToCheck {
 				if deniedMap[s] {
 					displayVal := strconv.Quote(s)
-					if c.Sensitive {
+					if c.Sensitive || p.SensitivePaths[c.Path] {
 						displayVal = "[REDACTED]"
 					}
 					return &ConfigError{
 						Stage:  StageValidate,
+						Path:   c.Path,
 						Source: span,
 						Err: fmt.Errorf("value %s for %q is in trusted denylist (enforced by %s)",
 							displayVal, c.Path, c.EnforcedBy),
@@ -254,7 +337,7 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 		}
 	}
 
-	// 3. Run application-owned custom validators
+	// 3. Run application-owned custom validators.
 	for _, validator := range p.CustomValidators {
 		if err := validator(effective); err != nil {
 			return &ConfigError{
@@ -265,6 +348,114 @@ func (p *PolicyEnvelope) Enforce(effective *Document, layers []SourceLayer) erro
 	}
 
 	return nil
+}
+
+func extractEffectivePathExpr(doc *Document, parts []string) (Expr, Span, bool) {
+	if doc == nil || len(parts) == 0 {
+		return nil, Span{}, false
+	}
+	if val := doc.PathValue(parts...); val != nil {
+		return val, SpanOf(val), true
+	}
+	if sec := doc.SectionPath(parts...); sec != nil {
+		var items []Expr
+		for _, it := range sec.Items {
+			if e, ok := it.(Entry); ok && e.Anonymous && e.Value != nil {
+				items = append(items, e.Value)
+			}
+		}
+		if len(items) > 0 || sec.EmptyBrace {
+			return List{Items: items, Span: sec.Span}, sec.Span, true
+		}
+	}
+	return nil, Span{}, false
+}
+
+func trustedSetAndUntrustedRemoved(layers []SourceLayer, parts []string) bool {
+	trustedSet := false
+	untrustedTouched := false
+	for _, layer := range layers {
+		if layer.Document == nil {
+			continue
+		}
+		if layer.Trusted {
+			if _, _, ok := extractEffectivePathExpr(layer.Document, parts); ok {
+				trustedSet = true
+			}
+		} else {
+			if _, touched := docTouchesPath(layer.Document, parts); touched {
+				untrustedTouched = true
+			}
+		}
+	}
+	return trustedSet && untrustedTouched
+}
+
+func docTouchesPath(doc *Document, parts []string) (Span, bool) {
+	if doc == nil || len(parts) == 0 {
+		return Span{}, false
+	}
+	return itemsTouchPath(doc.Items, parts)
+}
+
+func itemsTouchPath(items []Item, parts []string) (Span, bool) {
+	if len(parts) == 0 {
+		return Span{}, false
+	}
+	for _, it := range items {
+		switch v := it.(type) {
+		case Entry:
+			if sp, ok := entryTouchesPath(v, parts); ok {
+				return sp, true
+			}
+		case *Section:
+			if v.Name != parts[0] {
+				continue
+			}
+			if len(parts) == 1 {
+				return v.Span, true
+			}
+			if v.Mutation == MutationReplace || v.Mutation == MutationReplaceAll || v.Mutation == MutationUpsertReplace || v.Mutation.IsDelete() {
+				return v.Span, true
+			}
+			if sp, ok := itemsTouchPath(v.Items, parts[1:]); ok {
+				return sp, true
+			}
+		}
+	}
+	return Span{}, false
+}
+
+func entryTouchesPath(e Entry, parts []string) (Span, bool) {
+	if len(parts) == 0 || e.Anonymous {
+		return Span{}, false
+	}
+	segs := e.Path
+	if len(segs) == 0 {
+		ps := PathSegment{
+			Name:     e.Key,
+			Mutation: e.Mutation,
+			Span:     e.Span,
+		}
+		segs = []PathSegment{ps}
+	}
+	if len(segs) > len(parts) {
+		return Span{}, false
+	}
+	for i := range segs {
+		if segs[i].Name != parts[i] {
+			return Span{}, false
+		}
+	}
+	if len(segs) == len(parts) {
+		return e.Span, true
+	}
+	// Prefix segment replaces or deletes an ancestor of the protected path.
+	leaf := segs[len(segs)-1]
+	if leaf.Mutation == MutationReplace || leaf.Mutation == MutationReplaceAll || leaf.Mutation == MutationUpsertReplace || leaf.Mutation.IsDelete() || (leaf.Mutation == MutationNone && e.Bodyless) {
+		return e.Span, true
+	}
+	return Span{}, false
 }
 
 func extractInt(e Expr) (int64, error) {
@@ -312,14 +503,23 @@ func extractStrings(e Expr) ([]string, error) {
 
 // ComposeWithPolicy executes layer composition and verifies trusted policy constraints.
 func ComposeWithPolicy(layers []SourceLayer, opts CompositionOptions, policy *PolicyEnvelope) (*Document, error) {
-	effective, err := Compose(layers, opts)
+	res, err := ComposeWithPolicyDetailed(layers, opts, policy)
+	if err != nil {
+		return nil, err
+	}
+	return res.Document, nil
+}
+
+// ComposeWithPolicyDetailed executes layer composition returning diagnostics and verifies trusted policy constraints.
+func ComposeWithPolicyDetailed(layers []SourceLayer, opts CompositionOptions, policy *PolicyEnvelope) (*ComposeResult, error) {
+	res, err := ComposeDetailed(layers, opts)
 	if err != nil {
 		return nil, err
 	}
 	if policy != nil {
-		if err := policy.Enforce(effective, layers); err != nil {
+		if err := policy.Enforce(res.Document, layers); err != nil {
 			return nil, err
 		}
 	}
-	return effective, nil
+	return res, nil
 }
