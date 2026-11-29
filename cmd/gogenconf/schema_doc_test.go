@@ -23,6 +23,10 @@ func TestSchemaDoc_Execute(t *testing.T) {
 	}
 
 	args := []string{}
+	args = append(args, "--first")
+	args = append(args, "test")
+	args = append(args, "--root-type")
+	args = append(args, "test")
 	args = append(args, "--schema")
 	args = append(args, "test")
 	args = append(args, "--out")
@@ -44,6 +48,12 @@ func TestSchemaDoc_Execute(t *testing.T) {
 		t.Error("CommandAction was not called")
 	}
 
+	if cmd.goSource != "test" {
+		t.Errorf("Expected goSource to be 'test', got '%v'", cmd.goSource)
+	}
+	if cmd.rootType != "test" {
+		t.Errorf("Expected rootType to be 'test', got '%v'", cmd.rootType)
+	}
 	if cmd.schema != "test" {
 		t.Errorf("Expected schema to be 'test', got '%v'", cmd.schema)
 	}

@@ -3,10 +3,12 @@ Usage: gogenconf schema <subcommand>
 
 Subcommands:
 {{if .Recursive}}
+    schema doc                               Generate Markdown and man documentation from Go source or a schema
     schema list                              Inspect schema sections, fields, and Go types
     schema plan                              Inspect the generation plan without writing files
     schema validate                          Validate schema and generator constraints
 {{else}}
+    doc        Generate Markdown and man documentation from Go source or a schema
     list       Inspect schema sections, fields, and Go types
     plan       Inspect the generation plan without writing files
     validate   Validate schema and generator constraints
