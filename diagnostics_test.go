@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/arran4/gogenconf"
+	"github.com/arran4/gogenconf/internal/nativeconfig"
 )
 
 func TestParseRecordsSpans(t *testing.T) {
@@ -347,5 +348,50 @@ func TestSpanAndOriginFormatting(t *testing.T) {
 		if o.origin.String() != o.want {
 			t.Errorf("origin %v String() = %q, want %q", o.origin, o.origin.String(), o.want)
 		}
+	}
+}
+
+func TestStructuredNonfatalDiagnosticsAndRuntimeParity(t *testing.T) {
+	diag := gogenconf.Diagnostic{
+		Severity: gogenconf.SeverityWarning,
+		Code:     gogenconf.CodeSameLayerOverwrite,
+		Stage:    gogenconf.StageCompose,
+		Path:     "services.web.port",
+		Layer:    "project",
+		Span:     gogenconf.Span{Source: "project.ggc", Line: 12, Column: 5},
+		SupersededSpans: []gogenconf.Span{
+			{Source: "project.ggc", Line: 4, Column: 5},
+		},
+		Message: "assignment completely supersedes earlier contribution in same layer",
+	}
+	got := diag.String()
+	for _, want := range []string{
+		"warning",
+		"same_layer_overwrite",
+		"compose",
+		"layer=project",
+		"services.web.port",
+		"project.ggc:12:5",
+		"superseded: project.ggc:4:5",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("Diagnostic.String() = %q, expected substring %q", got, want)
+		}
+	}
+
+	rtDiag := nativeconfig.Diagnostic{
+		Severity: nativeconfig.SeverityWarning,
+		Code:     nativeconfig.CodeSameLayerOverwrite,
+		Stage:    nativeconfig.StageCompose,
+		Path:     "services.web.port",
+		Layer:    "project",
+		Span:     nativeconfig.Span{Source: "project.ggc", Line: 12, Column: 5},
+		SupersededSpans: []nativeconfig.Span{
+			{Source: "project.ggc", Line: 4, Column: 5},
+		},
+		Message: "assignment completely supersedes earlier contribution in same layer",
+	}
+	if rtDiag.String() != got {
+		t.Errorf("generated runtime Diagnostic.String() mismatch:\ngot:  %q\nwant: %q", rtDiag.String(), got)
 	}
 }

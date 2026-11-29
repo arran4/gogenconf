@@ -73,6 +73,7 @@ type Stage string
 
 const (
 	StageParse    Stage = "parse"
+	StageCompose  Stage = "compose"
 	StageMigrate  Stage = "migrate"
 	StageResolve  Stage = "resolve"
 	StageConvert  Stage = "convert"
@@ -80,6 +81,79 @@ const (
 	StageValidate Stage = "validate"
 	StageBind     Stage = "bind"
 )
+
+// DiagnosticSeverity classifies nonfatal configuration diagnostics.
+type DiagnosticSeverity string
+
+const (
+	SeverityWarning DiagnosticSeverity = "warning"
+	SeverityInfo    DiagnosticSeverity = "info"
+)
+
+// DiagnosticCode identifies machine-inspectable nonfatal diagnostics.
+type DiagnosticCode string
+
+const (
+	CodeSameLayerOverwrite DiagnosticCode = "same_layer_overwrite"
+)
+
+// Diagnostic represents a structured, nonfatal configuration diagnostic
+// (such as a same-layer complete overwrite warning), kept separate from fatal
+// *ConfigError results. Sensitive values must never be included in Message.
+type Diagnostic struct {
+	Severity        DiagnosticSeverity
+	Code            DiagnosticCode
+	Stage           Stage
+	Path            string
+	Layer           string
+	Span            Span   // primary (superseding) source span
+	SupersededSpans []Span // earlier superseded source span(s)
+	Message         string
+}
+
+func (d Diagnostic) String() string {
+	var parts []string
+	if d.Severity != "" {
+		parts = append(parts, string(d.Severity))
+	}
+	if d.Code != "" {
+		parts = append(parts, string(d.Code))
+	}
+	if d.Stage != "" {
+		parts = append(parts, string(d.Stage))
+	}
+	if d.Layer != "" {
+		parts = append(parts, "layer="+d.Layer)
+	}
+	if d.Path != "" {
+		parts = append(parts, d.Path)
+	}
+	if !d.Span.IsZero() {
+		parts = append(parts, d.Span.String())
+	}
+	header := strings.Join(parts, " ")
+	if header == "" {
+		header = "diagnostic"
+	}
+	var sup []string
+	for _, s := range d.SupersededSpans {
+		if !s.IsZero() {
+			sup = append(sup, s.String())
+		}
+	}
+	msg := d.Message
+	if len(sup) > 0 {
+		if msg != "" {
+			msg = fmt.Sprintf("%s (superseded: %s)", msg, strings.Join(sup, ", "))
+		} else {
+			msg = fmt.Sprintf("superseded: %s", strings.Join(sup, ", "))
+		}
+	}
+	if msg != "" {
+		return fmt.Sprintf("%s: %s", header, msg)
+	}
+	return header
+}
 
 // ConfigError wraps a configuration failure with lifecycle stage, field path,
 // and source span/provenance without leaking sensitive values.
