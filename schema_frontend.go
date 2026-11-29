@@ -22,6 +22,34 @@ func ParseSchemaNamed(r io.Reader, sourceName string) (*Schema, error) {
 	return ParseSchemaDocument(doc)
 }
 
+// ParseSchemaModel reads an optional standalone native schema document and
+// produces the canonical recursive Model via Schema.ToModel.
+func ParseSchemaModel(r io.Reader, sourceName string) (*Model, error) {
+	doc, err := ParseNamed(r, sourceName)
+	if err != nil {
+		return nil, err
+	}
+	s, err := ParseSchemaDocument(doc)
+	if err != nil {
+		return nil, err
+	}
+	m, err := s.ToModel()
+	if err != nil {
+		return nil, err
+	}
+	m.Source = sourceName
+	if doc.Identity != "" {
+		id := doc.Identity
+		if id == "gogenconf-schema" || id == "schema" {
+			id = ""
+		} else {
+			id = strings.TrimSuffix(id, "-schema")
+		}
+		m.Identity = id
+	}
+	return m, nil
+}
+
 // ParseSchemaDocument constructs a Schema from a parsed Document AST.
 func ParseSchemaDocument(d *Document) (*Schema, error) {
 	if d == nil {
@@ -539,9 +567,15 @@ func isValidGoType(t string) bool {
 	if t == "true" || t == "false" || t == "" {
 		return false
 	}
+	if keyType, elemType, ok := ParseMapType(t); ok {
+		return isValidGoType(keyType) && isValidGoType(elemType)
+	}
 	elem, _ := ParseType(t)
 	if elem == "" || elem == "true" || elem == "false" {
 		return false
+	}
+	if strings.HasPrefix(elem, "*") && len(elem) > 1 {
+		return isValidGoType(strings.TrimSpace(elem[1:]))
 	}
 	first := rune(elem[0])
 	return first == '*' || unicode.IsLetter(first) || first == '_'
