@@ -80,6 +80,12 @@ func (p *Plan) Generate() (FileSet, error) {
 		}
 	}
 
+	if p.HasCapability(CapabilityConstraints) {
+		if err := render("constraints.go.gotmpl", p.FilePrefix+"constraints_generated.go"); err != nil {
+			return nil, err
+		}
+	}
+
 	if p.HasCapability(CapabilityResolver) {
 		if err := render("resolve.go.gotmpl", p.FilePrefix+"resolve_generated.go"); err != nil {
 			return nil, err
