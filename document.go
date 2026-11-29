@@ -75,7 +75,6 @@ const (
 	StageParse    Stage = "parse"
 	StageCompose  Stage = "compose"
 	StageMigrate  Stage = "migrate"
-	StageCompose  Stage = "compose"
 	StageResolve  Stage = "resolve"
 	StageConvert  Stage = "convert"
 	StageSanitize Stage = "sanitize"

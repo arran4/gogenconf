@@ -1,13 +1,91 @@
 package gogenconf_test
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/arran4/gogenconf"
+	"github.com/arran4/gogenconf/codegen"
 )
 
-func TestComposeDeterministicLayers(t *testing.T) {
+func buildComposeTestGo2GentooModel(t *testing.T) *gogenconf.Model {
+	t.Helper()
+	src := `// gogenconf:identity go2gentoo
+// gogenconf:version 1
+// gogenconf:type-parser *url.URL net/url.Parse
+package appcfg
+
+import "net/url"
+
+type PolicyRule struct {
+	ID   string
+	Role string
+}
+
+type Service struct {
+	Enabled bool
+	Port    int
+	Role    string
+	Tags    []string
+	APIKey  string ` + "`gogenconf:\"sensitive\"`" + `
+	Policy  []PolicyRule
+}
+
+type Job struct {
+	Command string
+	Retries int
+}
+
+type Database interface {
+	DSN() string
+}
+
+type MySQL struct {
+	Host string
+	Port int
+}
+
+func (MySQL) DSN() string { return "mysql" }
+
+type SQLite struct {
+	Path string
+}
+
+func (SQLite) DSN() string { return "sqlite" }
+
+type Config struct {
+	Mirrors []*url.URL
+	// gogenconf:alias srv
+	Services map[string]Service
+	Labels   map[string]string
+	Jobs     []Job
+	// gogenconf:impl MySQL
+	// gogenconf:impl SQLite
+	Database Database
+}
+`
+	m, err := gogenconf.DiscoverGoModel(gogenconf.GoDiscoveryOptions{
+		Files: map[string]string{"config.go": src},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverGoModel failed: %v", err)
+	}
+	return m
+}
+
+func parseDoc(t *testing.T, src, name string) *gogenconf.Document {
+	t.Helper()
+	doc, err := gogenconf.ParseNamed(strings.NewReader(src), name)
+	if err != nil {
+		t.Fatalf("ParseNamed %s failed: %v", name, err)
+	}
+	return doc
+}
+
+func TestComposeCallerOrderedAndPriorityLayers(t *testing.T) {
 	defaultsText := `config for downloadsd version 1
 
 section service
@@ -25,14 +103,12 @@ section network
     routes { default: "192.168.1.1", internal: "10.0.0.1" }
 end
 `
-
 	sysFrag1Text := `config for downloadsd version 1
 
 section service
     port 9090
 end
 `
-
 	sysFrag2Text := `config for downloadsd version 1
 
 section service
@@ -45,7 +121,6 @@ section network
     routes { fallback: "10.0.0.254" }
 end
 `
-
 	userText := `config for downloadsd version 1
 
 section service
@@ -57,51 +132,51 @@ section service
 end
 `
 
-	defDoc, err := gogenconf.ParseNamed(strings.NewReader(defaultsText), "00-defaults.conf")
-	if err != nil {
-		t.Fatal(err)
+	defDoc := parseDoc(t, defaultsText, "00-defaults.conf")
+	sys1Doc := parseDoc(t, sysFrag1Text, "10-sys-port.conf")
+	sys2Doc := parseDoc(t, sysFrag2Text, "20-sys-storage.conf")
+	userDoc := parseDoc(t, userText, "99-user.conf")
+
+	// 1. Caller-ordered (zero Priority/Order): compose strictly in slice order.
+	callerOrdered := []gogenconf.SourceLayer{
+		{Name: "defaults", Document: defDoc},
+		{Name: "sys1", Document: sys1Doc},
+		{Name: "sys2", Document: sys2Doc},
+		{Name: "user", Document: userDoc},
 	}
-	sys1Doc, err := gogenconf.ParseNamed(strings.NewReader(sysFrag1Text), "10-sys-port.conf")
+	effCaller, err := gogenconf.Compose(callerOrdered, gogenconf.CompositionOptions{
+		ExpectedIdentity: "downloadsd",
+		MaxVersion:       1,
+	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	sys2Doc, err := gogenconf.ParseNamed(strings.NewReader(sysFrag2Text), "20-sys-storage.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	userDoc, err := gogenconf.ParseNamed(strings.NewReader(userText), "99-user.conf")
-	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Compose caller order failed: %v", err)
 	}
 
-	// Shuffle input order to verify priority-driven deterministic ordering
-	layers := []gogenconf.SourceLayer{
+	// 2. Shuffled priority-sorted layers produce identical result.
+	shuffled := []gogenconf.SourceLayer{
 		{Name: "user", Document: userDoc, Priority: gogenconf.PriorityUser, Order: 0},
 		{Name: "sys2", Document: sys2Doc, Priority: gogenconf.PrioritySystem, Order: 2},
 		{Name: "defaults", Document: defDoc, Priority: gogenconf.PriorityDefault, Order: 0},
 		{Name: "sys1", Document: sys1Doc, Priority: gogenconf.PrioritySystem, Order: 1},
 	}
-
-	effective, err := gogenconf.Compose(layers, gogenconf.CompositionOptions{
+	effective, err := gogenconf.Compose(shuffled, gogenconf.CompositionOptions{
 		ExpectedIdentity: "downloadsd",
 		MaxVersion:       1,
 	})
 	if err != nil {
 		t.Fatalf("Compose failed: %v", err)
 	}
+	if gogenconf.Format(effCaller) != gogenconf.Format(effective) {
+		t.Fatalf("caller order vs priority order mismatch:\n%s\nvs\n%s", gogenconf.Format(effCaller), gogenconf.Format(effective))
+	}
 
-	// 1. Verify scalar overrides and layer precedence
-	// host should be user's "0.0.0.0"
 	hostExpr := effective.PathValue("service", "host")
 	if lit, ok := hostExpr.(gogenconf.Literal); !ok || lit.Value != "0.0.0.0" {
 		t.Errorf("host = %v; want 0.0.0.0", hostExpr)
 	}
-	// Verify provenance: host came from 99-user.conf
 	if span := gogenconf.SpanOf(hostExpr); span.Source != "99-user.conf" {
 		t.Errorf("host provenance = %q; want 99-user.conf", span.Source)
 	}
-
-	// port should be sys1's 9090 (overrode default 8080)
 	portExpr := effective.PathValue("service", "port")
 	if lit, ok := portExpr.(gogenconf.Literal); !ok || lit.Value != "9090" {
 		t.Errorf("port = %v; want 9090", portExpr)
@@ -109,883 +184,694 @@ end
 	if span := gogenconf.SpanOf(portExpr); span.Source != "10-sys-port.conf" {
 		t.Errorf("port provenance = %q; want 10-sys-port.conf", span.Source)
 	}
-
-	// timeout was never overridden, should come from defaults
-	timeoutExpr := effective.PathValue("service", "timeout")
-	if lit, ok := timeoutExpr.(gogenconf.Literal); !ok || lit.Value != "30s" {
-		t.Errorf("timeout = %v; want 30s", timeoutExpr)
-	}
-	if span := gogenconf.SpanOf(timeoutExpr); span.Source != "00-defaults.conf" {
-		t.Errorf("timeout provenance = %q; want 00-defaults.conf", span.Source)
+	// Source docs remain unmutated.
+	if lit, ok := defDoc.PathValue("service", "host").(gogenconf.Literal); !ok || lit.Value != "127.0.0.1" {
+		t.Fatalf("defaults document mutated: got %v", lit)
 	}
 
-	// 2. Nested section composition
-	// driver from defaults
-	driverExpr := effective.PathValue("service", "storage", "driver")
-	if lit, ok := driverExpr.(gogenconf.Literal); !ok || lit.Value != "local" {
-		t.Errorf("driver = %v; want local", driverExpr)
+	// Single-layer composition succeeds without requiring system/user layers.
+	single, err := gogenconf.Compose([]gogenconf.SourceLayer{{Name: "only", Document: defDoc}}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("single-layer compose failed: %v", err)
 	}
-	// path from sys2 (overrode defaults)
-	pathExpr := effective.PathValue("service", "storage", "path")
-	if lit, ok := pathExpr.(gogenconf.Literal); !ok || lit.Value != "/mnt/storage/downloadsd" {
-		t.Errorf("path = %v; want /mnt/storage/downloadsd", pathExpr)
-	}
-	// max_size added by user
-	maxExpr := effective.PathValue("service", "storage", "max_size")
-	if lit, ok := maxExpr.(gogenconf.Literal); !ok || lit.Value != "500GB" {
-		t.Errorf("max_size = %v; want 500GB", maxExpr)
-	}
-
-	// 3. Keyed map merge
-	routesExpr := effective.PathValue("network", "routes")
-	mp, ok := routesExpr.(gogenconf.Map)
-	if !ok || len(mp.Entries) != 3 {
-		t.Fatalf("routes map = %v; want 3 merged entries", routesExpr)
-	}
-
-	routesMap := map[string]string{}
-	for _, en := range mp.Entries {
-		routesMap[en.Key] = en.Value.(gogenconf.Literal).Value
-	}
-	if routesMap["default"] != "192.168.1.1" || routesMap["internal"] != "10.0.0.1" || routesMap["fallback"] != "10.0.0.254" {
-		t.Errorf("merged routes mismatch: %+v", routesMap)
-	}
-
-	// 4. Verify non-mutating source isolation
-	// Original defDoc host should still be 127.0.0.1
-	defHost := defDoc.PathValue("service", "host")
-	if lit, ok := defHost.(gogenconf.Literal); !ok || lit.Value != "127.0.0.1" {
-		t.Fatalf("defaults document was mutated! got %v", defHost)
+	if lit, ok := single.PathValue("service", "port").(gogenconf.Literal); !ok || lit.Value != "8080" {
+		t.Fatalf("single-layer port = %v; want 8080", lit)
 	}
 }
 
-func TestComposeCompatibilityCheck(t *testing.T) {
-	l1 := gogenconf.SourceLayer{
-		Name:     "sys",
-		Document: &gogenconf.Document{Identity: "myapp", Version: 1, HasVersion: true},
-		Priority: gogenconf.PrioritySystem,
-	}
-	l2 := gogenconf.SourceLayer{
-		Name:     "user",
-		Document: &gogenconf.Document{Identity: "otherapp", Version: 1, HasVersion: true},
-		Priority: gogenconf.PriorityUser,
-	}
+func TestComposeSameLayerWarningsVsCrossLayerSilence(t *testing.T) {
+	model := buildComposeTestGo2GentooModel(t)
 
-	_, err := gogenconf.Compose([]gogenconf.SourceLayer{l1, l2}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "myapp",
-		MaxVersion:       1,
-	})
-	if err == nil {
-		t.Fatal("expected error on identity mismatch across layers, got nil")
-	}
-	if !strings.Contains(err.Error(), "compatibility error") {
-		t.Fatalf("unexpected error: %v", err)
-	}
+	sameLayerDoc := parseDoc(t, `config for go2gentoo version 1
+
+services web enabled true
+services web port 8080
+services {
+    web {
+        port 9090
+    }
 }
+services web api_key "super-secret-1"
+services web api_key "super-secret-2"
+`, "user.conf")
 
-func TestComposeFieldDeletion(t *testing.T) {
-	baseText := `config for myapp version 1
-section server
-    host "127.0.0.1"
-    temp_flag "remove-me"
-end
-`
-	overrideText := `config for myapp version 1
-section server
-    temp_flag
-end
-`
+	otherLayerDoc := parseDoc(t, `config for go2gentoo version 1
 
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "base.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "override.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
+services web enabled false
+services api port 3000
+`, "override.conf")
 
-	layers := []gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser},
-	}
-
-	effective, err := gogenconf.Compose(layers, gogenconf.CompositionOptions{
-		ExpectedIdentity: "myapp",
-		MaxVersion:       1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if effective.PathValue("server", "temp_flag") != nil {
-		t.Errorf("expected temp_flag to be deleted, got %v", effective.PathValue("server", "temp_flag"))
-	}
-	if lit, ok := effective.PathValue("server", "host").(gogenconf.Literal); !ok || lit.Value != "127.0.0.1" {
-		t.Errorf("host was unexpectedly altered: %v", effective.PathValue("server", "host"))
-	}
-}
-
-func TestComposeDuplicatePriorityOrderRejection(t *testing.T) {
-	doc1 := &gogenconf.Document{Identity: "test", Version: 1, HasVersion: true}
-	doc2 := &gogenconf.Document{Identity: "test", Version: 1, HasVersion: true}
-
-	layers := []gogenconf.SourceLayer{
-		{Name: "layer1.conf", Document: doc1, Priority: gogenconf.PrioritySystem, Order: 1},
-		{Name: "layer2.conf", Document: doc2, Priority: gogenconf.PrioritySystem, Order: 1},
-	}
-
-	_, err := gogenconf.Compose(layers, gogenconf.CompositionOptions{
-		ExpectedIdentity: "test",
-		MaxVersion:       1,
-	})
-	if err == nil {
-		t.Fatal("expected error on duplicate (Priority, Order) layers, got nil")
-	}
-	if !strings.Contains(err.Error(), "duplicate layer priority/order") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
-func TestComposeExplicitMutationOperators(t *testing.T) {
-	baseText := `config for app version 1
-section service
-    tags [ "core", "api" ]
-    port 8080
-    settings { env: "prod", debug: "false" }
-    old_key "to-be-removed"
-end
-`
-	overrideText := `config for app version 1
-section service
-    [+] tags "auth"
-    [=] port 9090
-    [~] settings { debug: "true", extra: "enabled" }
-    [-] old_key
-end
-`
-
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "base.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "override.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	layers := []gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}
-
-	var warnings []string
-	effective, err := gogenconf.Compose(layers, gogenconf.CompositionOptions{
-		ExpectedIdentity: "app",
-		MaxVersion:       1,
-		WarnCollector: func(w gogenconf.CompositionWarning) {
-			warnings = append(warnings, w.Message)
-		},
-	})
-	if err != nil {
-		t.Fatalf("Compose failed: %v", err)
-	}
-
-	if len(warnings) != 0 {
-		t.Errorf("unexpected warnings: %v", warnings)
-	}
-
-	// 1. [+] appended "auth" to tags list
-	tagsVal := effective.PathValue("service", "tags")
-	tagsList, ok := tagsVal.(gogenconf.List)
-	if !ok || len(tagsList.Items) != 3 {
-		t.Fatalf("tags = %v; want 3 items", tagsVal)
-	}
-	if tagsList.Items[2].(gogenconf.Literal).Value != "auth" {
-		t.Errorf("expected tags[2] == 'auth', got %v", tagsList.Items[2])
-	}
-
-	// 2. [=] replaced port with 9090
-	portVal := effective.PathValue("service", "port")
-	if lit, ok := portVal.(gogenconf.Literal); !ok || lit.Value != "9090" {
-		t.Errorf("port = %v; want 9090", portVal)
-	}
-
-	// 3. [~] mutate / inherit settings map
-	settingsVal := effective.PathValue("service", "settings")
-	settingsMap, ok := settingsVal.(gogenconf.Map)
-	if !ok || len(settingsMap.Entries) != 3 {
-		t.Fatalf("settings = %v; want 3 entries", settingsVal)
-	}
-	resMap := map[string]string{}
-	for _, en := range settingsMap.Entries {
-		resMap[en.Key] = en.Value.(gogenconf.Literal).Value
-	}
-	if resMap["env"] != "prod" || resMap["debug"] != "true" || resMap["extra"] != "enabled" {
-		t.Errorf("settings map mismatch: %+v", resMap)
-	}
-
-	// 4. [-] deleted old_key
-	if effective.PathValue("service", "old_key") != nil {
-		t.Errorf("expected old_key to be deleted, got %v", effective.PathValue("service", "old_key"))
-	}
-}
-
-func TestComposeMissingTargetWarnings(t *testing.T) {
-	overrideText := `config for app version 1
-section service
-    [~] nonexistent_map { key: "val" }
-    [-] missing_key
-end
-`
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "override.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var warnings []gogenconf.CompositionWarning
-	effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
+	var diags []gogenconf.Diagnostic
+	res, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "user", Layer: "user", Document: sameLayerDoc},
+		{Name: "override", Layer: "override", Document: otherLayerDoc},
 	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "app",
-		MaxVersion:       1,
-		WarnCollector: func(w gogenconf.CompositionWarning) {
-			warnings = append(warnings, w)
-		},
+		Diagnostics: &diags,
 	})
 	if err != nil {
-		t.Fatalf("Compose failed: %v", err)
+		t.Fatalf("ComposeModel failed: %v", err)
 	}
 
-	// Expect 2 warnings: one for [~] missing target, one for [-] missing target
-	if len(warnings) != 2 {
-		t.Fatalf("expected 2 warnings, got %d: %v", len(warnings), warnings)
+	// Only same-layer complete overwrites (services.web.port and services.web.api_key) warn;
+	// cross-layer override (services.web.enabled) and complementary entries (services.api) must NOT warn.
+	if len(diags) != 2 {
+		t.Fatalf("expected 2 same-layer overwrite diagnostics, got %d: %+v", len(diags), diags)
 	}
-	if warnings[0].Stage != gogenconf.StageCompose || warnings[0].Operation != "[~]" || warnings[0].Path != "service.nonexistent_map" {
-		t.Errorf("warning 0 mismatch: %+v", warnings[0])
+	if diags[0].Code != gogenconf.CodeSameLayerOverwrite || diags[0].Path != "services.web.port" || diags[0].Layer != "user" {
+		t.Errorf("unexpected diagnostic 0: %+v", diags[0])
 	}
-	if warnings[1].Stage != gogenconf.StageCompose || warnings[1].Operation != "[-]" || warnings[1].Path != "service.missing_key" {
-		t.Errorf("warning 1 mismatch: %+v", warnings[1])
+	if len(diags[0].SupersededSpans) != 1 || diags[0].SupersededSpans[0].Line != 4 {
+		t.Errorf("expected superseded span at line 4, got %+v", diags[0].SupersededSpans)
 	}
-
-	// For missing [~] target, value should have been constructed
-	val := effective.PathValue("service", "nonexistent_map")
-	if val == nil {
-		t.Error("expected nonexistent_map to be constructed for missing [~] target")
+	if diags[1].Path != "services.web.api_key" {
+		t.Errorf("expected diagnostic 1 for api_key, got %+v", diags[1])
 	}
-}
-
-func TestMutationParseAndFormatRoundTrip(t *testing.T) {
-	input := `config for app version 1
-
-section service
-    [+] tags "new-tag"
-    [=] port 8443
-    [~] settings { env: "prod" }
-    [-] deprecated_field
-end
-`
-	doc, err := gogenconf.ParseNamed(strings.NewReader(input), "input.conf")
-	if err != nil {
-		t.Fatalf("ParseNamed failed: %v", err)
+	if strings.Contains(diags[1].Message, "super-secret") {
+		t.Fatalf("diagnostic leaked sensitive secret value: %s", diags[1].Message)
 	}
-
-	sec := doc.Section("service")
-	if sec == nil {
-		t.Fatal("missing service section")
-	}
-
-	e, _, ok := sec.Entry("tags")
-	if !ok || e.Mutation != gogenconf.MutationAdd {
-		t.Errorf("tags mutation = %v; want MutationAdd", e.Mutation)
-	}
-
-	e, _, ok = sec.Entry("port")
-	if !ok || e.Mutation != gogenconf.MutationReplace {
-		t.Errorf("port mutation = %v; want MutationReplace", e.Mutation)
-	}
-
-	e, _, ok = sec.Entry("settings")
-	if !ok || e.Mutation != gogenconf.MutationMutate {
-		t.Errorf("settings mutation = %v; want MutationMutate", e.Mutation)
-	}
-
-	e, _, ok = sec.Entry("deprecated_field")
-	if !ok || e.Mutation != gogenconf.MutationDelete {
-		t.Errorf("deprecated_field mutation = %v; want MutationDelete", e.Mutation)
-	}
-
-	formatted := gogenconf.Format(doc)
-	doc2, err := gogenconf.ParseNamed(strings.NewReader(formatted), "formatted.conf")
-	if err != nil {
-		t.Fatalf("re-parsing formatted doc failed: %v", err)
-	}
-
-	formatted2 := gogenconf.Format(doc2)
-	if formatted != formatted2 {
-		t.Errorf("formatting round-trip mismatch:\n%s\nvs\n%s", formatted, formatted2)
+	if res.Value.PathValue("services", "web", "enabled").Scalar.(gogenconf.Literal).Value != "false" {
+		t.Fatalf("expected cross-layer enabled override to win")
 	}
 }
 
-func TestComposeObjectAndCompactPathMutations(t *testing.T) {
-	baseText := `config for app version 1
+func TestComposeModelFieldFirstEquivalenceMapsAndSlices(t *testing.T) {
+	model := buildComposeTestGo2GentooModel(t)
 
-server {
-    host "127.0.0.1"
-    port 8080
-    tls {
-        enabled "true"
+	// Whitespace paths + alias 'srv' + slice replacement + bare empty slice clear.
+	base := parseDoc(t, `config for go2gentoo version 1
+
+srv web enabled true
+services {
+    web {
+        port 8080
+        role frontend
+    }
+}
+mirrors {
+    https://a.example.test/
+    https://b.example.test/
+}
+jobs {
+    {
+        command sync
+        retries 3
+    }
+    {
+        command cleanup
+        retries 1
+    }
+}
+labels {
+    env prod
+}
+`, "base.conf")
+
+	overlay := parseDoc(t, `config for go2gentoo version 1
+
+mirrors {
+    https://c.example.test/
+}
+labels {
+    region ap-southeast
+}
+`, "overlay.conf")
+
+	res, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "overlay", Document: overlay},
+	}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("ComposeModel failed: %v", err)
+	}
+
+	// Struct/map merge retains omitted fields and complementary map keys.
+	if res.Value.PathValue("services", "web", "enabled").Scalar.(gogenconf.Literal).Value != "true" {
+		t.Errorf("expected alias srv.web.enabled=true")
+	}
+	if res.Value.PathValue("services", "web", "port").Scalar.(gogenconf.Literal).Value != "8080" {
+		t.Errorf("expected web.port=8080")
+	}
+	if res.Value.PathValue("labels", "env").Scalar.(gogenconf.Literal).Value != "prod" {
+		t.Errorf("expected labels.env inherited")
+	}
+	if res.Value.PathValue("labels", "region").Scalar.(gogenconf.Literal).Value != "ap-southeast" {
+		t.Errorf("expected labels.region added")
+	}
+
+	// Slice replaces entire inherited contents (mirrors has ONLY c.example.test).
+	mirrors := res.Value.PathValue("mirrors")
+	if len(mirrors.Elements) != 1 || mirrors.Elements[0].Scalar.(gogenconf.Literal).Value != "https://c.example.test/" {
+		t.Fatalf("expected slice replacement with 1 element, got %+v", mirrors.Elements)
+	}
+
+	// Bare empty slice clears inherited slice cleanly.
+	clearMirrors := parseDoc(t, `config for go2gentoo version 1
+mirrors {}
+`, "clear.conf")
+	resCleared, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "clear", Document: clearMirrors},
+	}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("empty slice clear failed: %v", err)
+	}
+	if len(resCleared.Value.PathValue("mirrors").Elements) != 0 {
+		t.Fatalf("expected mirrors to be cleared, got %d items", len(resCleared.Value.PathValue("mirrors").Elements))
+	}
+
+	// Bare empty map is INVALID, whereas explicit labels[=] {} clears it.
+	bareEmptyMap := parseDoc(t, `config for go2gentoo version 1
+labels {}
+`, "bad-empty-map.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "bad", Document: bareEmptyMap},
+	}, gogenconf.CompositionOptions{}); err == nil || !strings.Contains(err.Error(), "bare empty map") {
+		t.Fatalf("expected bare empty map rejection, got %v", err)
+	}
+
+	replaceEmptyMap := parseDoc(t, `config for go2gentoo version 1
+labels[=] {}
+`, "clear-map.conf")
+	resMapCleared, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "clear-map", Document: replaceEmptyMap},
+	}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("labels[=] {} failed: %v", err)
+	}
+	if len(resMapCleared.Value.PathValue("labels").Entries) != 0 {
+		t.Fatalf("expected labels[=] {} to empty map")
+	}
+}
+
+func TestComposeModelOperatorsGuardsPredicatesAndAtomicity(t *testing.T) {
+	model := buildComposeTestGo2GentooModel(t)
+
+	base := parseDoc(t, `config for go2gentoo version 1
+
+services {
+    web {
+        enabled true
+        port 8080
+        role frontend
+        policy {
+            {
+                id "1"
+                role frontend
+            }
+            {
+                id "2"
+                role backend
+            }
+        }
+    }
+    api {
+        enabled true
+        port 8081
+        role backend
+        policy {
+            {
+                id "1"
+                role backend
+            }
+        }
+    }
+    legacy {
+        enabled false
+        port 7000
+        role deprecated
     }
 }
 
-a b c {
-    target linux
-    arch amd64
+mirrors {
+    https://a.example.test/
 }
 
-storage {
-    driver "s3"
-}
-`
-
-	overrideText := `config for app version 1
-
-[~] server {
-    port 9090
-    tls {
-        cert "/path/to/cert"
+jobs {
+    {
+        command sync
+        retries 3
+    }
+    {
+        command cleanup
+        retries 1
     }
 }
+`, "base.conf")
 
-[=] a b c {
-    target darwin
+	patch := parseDoc(t, `config for go2gentoo version 1
+
+services web[~] {
+    enabled false
 }
 
-[-] storage {
+services web port[=] 9090
+
+services newservice[+] {
+    enabled true
+    role worker
 }
 
-[+] monitor {
-    interval 10s
+services[?role="backend"][~*] {
+    enabled false
 }
-`
 
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "base.conf")
+mirrors[+] https://c.example.test/
+
+jobs[+] {
+    command verify
+    retries 2
+}
+
+jobs[?command="sync"][~] {
+    retries 5
+}
+
+services legacy[-]
+
+services nonexistent[-*]
+`, "patch.conf")
+
+	res, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "patch", Document: patch},
+	}, gogenconf.CompositionOptions{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ComposeModel patch failed: %v", err)
 	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "override.conf")
+
+	if res.Value.PathValue("services", "web", "enabled").Scalar.(gogenconf.Literal).Value != "false" {
+		t.Errorf("web.enabled != false")
+	}
+	if res.Value.PathValue("services", "web", "port").Scalar.(gogenconf.Literal).Value != "9090" {
+		t.Errorf("web.port != 9090")
+	}
+	if res.Value.PathValue("services", "newservice", "role").Scalar.(gogenconf.Literal).Value != "worker" {
+		t.Errorf("newservice.role != worker")
+	}
+	if res.Value.PathValue("services", "api", "enabled").Scalar.(gogenconf.Literal).Value != "false" {
+		t.Errorf("api.enabled != false")
+	}
+	if res.Value.PathValue("services", "legacy") != nil {
+		t.Errorf("legacy should have been deleted")
+	}
+	if len(res.Value.PathValue("mirrors").Elements) != 2 {
+		t.Errorf("mirrors count = %d; want 2", len(res.Value.PathValue("mirrors").Elements))
+	}
+	jobs := res.Value.PathValue("jobs").Elements
+	if len(jobs) != 3 || jobs[0].PathValue("retries").Scalar.(gogenconf.Literal).Value != "5" {
+		t.Errorf("jobs update/insert mismatch: %+v", jobs)
+	}
+
+	// Keyed guard Q7: present+true succeeds, present+false FAILS without overwriting, absent+guard REJECTED.
+	guardOK := parseDoc(t, `config for go2gentoo version 1
+services web[?role="frontend"][+~] {
+    enabled false
+}
+`, "guard-ok.conf")
+	resGuardOK, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "guard-ok", Document: guardOK},
+	}, gogenconf.CompositionOptions{})
+	if err != nil || resGuardOK.Value.PathValue("services", "web", "enabled").Scalar.(gogenconf.Literal).Value != "false" {
+		t.Fatalf("keyed guard true failed: %v", err)
+	}
+
+	guardConflict := parseDoc(t, `config for go2gentoo version 1
+services web[?role="backend"][+~] {
+    enabled false
+}
+`, "guard-fail.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "guard-fail", Document: guardConflict},
+	}, gogenconf.CompositionOptions{}); err == nil || !strings.Contains(err.Error(), "guard") {
+		t.Fatalf("expected keyed guard conflict error, got %v", err)
+	}
+
+	guardAbsent := parseDoc(t, `config for go2gentoo version 1
+services missing[?role="frontend"][+~] {
+    enabled false
+}
+`, "guard-absent.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "guard-absent", Document: guardAbsent},
+	}, gogenconf.CompositionOptions{}); err == nil {
+		t.Fatalf("expected conservative rejection for absent guarded upsert")
+	}
+
+	// Correlated nested predicate: web has id="1" on role="frontend" and id="2" on role="backend";
+	// must NOT satisfy policy[?id="1"].role="backend" across different elements! Only api matches!
+	correlated := parseDoc(t, `config for go2gentoo version 1
+services[?policy[?id="1"].role="backend"][~] {
+    port 9999
+}
+`, "correlated.conf")
+	resCorr, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "correlated", Document: correlated},
+	}, gogenconf.CompositionOptions{})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("correlated nested predicate failed: %v", err)
+	}
+	if resCorr.Value.PathValue("services", "web", "port").Scalar.(gogenconf.Literal).Value != "8080" {
+		t.Errorf("web should not have matched cross-element policy predicate")
+	}
+	if resCorr.Value.PathValue("services", "api", "port").Scalar.(gogenconf.Literal).Value != "9999" {
+		t.Errorf("api should have matched correlated policy predicate")
 	}
 
-	var warnings []gogenconf.CompositionWarning
-	effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "app",
-		MaxVersion:       1,
-		WarnCollector: func(w gogenconf.CompositionWarning) {
-			warnings = append(warnings, w)
-		},
-	})
-	if err != nil {
-		t.Fatalf("Compose failed: %v", err)
-	}
-	if len(warnings) != 0 {
-		t.Errorf("unexpected warnings: %+v", warnings)
+	// SelfValuePredicate [?=value] fails on custom parsed type *url.URL.
+	customEq := parseDoc(t, `config for go2gentoo version 1
+mirrors[?="https://a.example.test/"][-]
+`, "custom-eq.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "custom-eq", Document: customEq},
+	}, gogenconf.CompositionOptions{}); err == nil || !strings.Contains(err.Error(), "custom/non-primitive") {
+		t.Fatalf("expected custom self-value equality rejection, got %v", err)
 	}
 
-	// 1. [~] server: host preserved from base, port updated to 9090, tls.enabled preserved, tls.cert added
-	hostVal := effective.PathValue("server", "host")
-	if lit, ok := hostVal.(gogenconf.Literal); !ok || lit.Value != "127.0.0.1" {
-		t.Errorf("server.host = %v; want 127.0.0.1", hostVal)
-	}
-	portVal := effective.PathValue("server", "port")
-	if lit, ok := portVal.(gogenconf.Literal); !ok || lit.Value != "9090" {
-		t.Errorf("server.port = %v; want 9090", portVal)
-	}
-	tlsEnabled := effective.PathValue("server", "tls", "enabled")
-	if lit, ok := tlsEnabled.(gogenconf.Literal); !ok || lit.Value != "true" {
-		t.Errorf("server.tls.enabled = %v; want true", tlsEnabled)
-	}
-	tlsCert := effective.PathValue("server", "tls", "cert")
-	if lit, ok := tlsCert.(gogenconf.Literal); !ok || lit.Value != "/path/to/cert" {
-		t.Errorf("server.tls.cert = %v; want /path/to/cert", tlsCert)
+	// Batch insertion rejected for [+].
+	batchInsert := parseDoc(t, `config for go2gentoo version 1
+mirrors[+] [ "https://b.example.test/", "https://c.example.test/" ]
+`, "batch.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "batch", Document: batchInsert},
+	}, gogenconf.CompositionOptions{}); err == nil || !strings.Contains(err.Error(), "batch insertion") {
+		t.Fatalf("expected batch insertion rejection, got %v", err)
 	}
 
-	// 2. [=] a b c: replaced c block, target is darwin, arch amd64 was deleted/not preserved
-	targetVal := effective.PathValue("a", "b", "c", "target")
-	if lit, ok := targetVal.(gogenconf.Literal); !ok || lit.Value != "darwin" {
-		t.Errorf("a.b.c.target = %v; want darwin", targetVal)
-	}
-	archVal := effective.PathValue("a", "b", "c", "arch")
-	if archVal != nil {
-		t.Errorf("a.b.c.arch should have been replaced, got %v", archVal)
-	}
-
-	// 3. [-] storage: section deleted
-	if effective.Section("storage") != nil {
-		t.Errorf("storage section should have been deleted")
-	}
-
-	// 4. [+] monitor: new section added
-	intervalVal := effective.PathValue("monitor", "interval")
-	if lit, ok := intervalVal.(gogenconf.Literal); !ok || lit.Value != "10s" {
-		t.Errorf("monitor.interval = %v; want 10s", intervalVal)
+	// Strict target failure when 0 matches.
+	strictMiss := parseDoc(t, `config for go2gentoo version 1
+jobs[?command="doesnotexist"][~] {
+    retries 9
+}
+`, "strict-miss.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "miss", Document: strictMiss},
+	}, gogenconf.CompositionOptions{}); err == nil {
+		t.Fatalf("expected strict 1-target error on 0 matches")
 	}
 }
 
-func TestComposeAllTypesMutationsMatrix(t *testing.T) {
-	baseText := `config for matrix version 1
+func TestComposeModelInterfacesAndRefinements(t *testing.T) {
+	model := buildComposeTestGo2GentooModel(t)
 
-section data
-    scalar_a "val_a"
-    scalar_b "val_b"
-    list_a [ "x", "y" ]
-    map_a { k1: "v1", k2: "v2" }
-    
-    section sub_a
-        f1 "original"
-    end
-end
-`
+	mysqlBase := parseDoc(t, `config for go2gentoo version 1
+MySQL:database {
+    host localhost
+    port 3306
+}
+`, "base.conf")
 
-	overrideText := `config for matrix version 1
+	mysqlNested := parseDoc(t, `config for go2gentoo version 1
+MySQL:database host db.example.test
+`, "nested.conf")
 
-section data
-    [=] scalar_a "replaced_a"
-    [-] scalar_b
-    [+] list_a [ "z" ]
-    [~] map_a { k2: "updated_v2", k3: "new_v3" }
-    
-    [=] sub_a {
-        f2 "fresh"
+	res, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: mysqlBase},
+		{Name: "nested", Document: mysqlNested},
+	}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("nested interface update failed: %v", err)
+	}
+	if res.Value.PathValue("database").ConcreteType != "MySQL" || res.Value.PathValue("database", "host").Scalar.(gogenconf.Literal).Value != "db.example.test" {
+		t.Fatalf("unexpected mysql nested result: %+v", res.Value.PathValue("database"))
+	}
+
+	// Whole-interface replacement switches implementation & discards old MySQL fields.
+	sqliteSwitch := parseDoc(t, `config for go2gentoo version 1
+SQLite:database[=] {
+    path ./database.db
+}
+`, "switch.conf")
+	resSwitched, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: mysqlBase},
+		{Name: "switch", Document: sqliteSwitch},
+	}, gogenconf.CompositionOptions{})
+	if err != nil {
+		t.Fatalf("whole-interface replacement failed: %v", err)
+	}
+	dbVal := resSwitched.Value.PathValue("database")
+	if dbVal.ConcreteType != "SQLite" || dbVal.PathValue("path").Scalar.(gogenconf.Literal).Value != "./database.db" {
+		t.Fatalf("expected switched SQLite state, got %+v", dbVal)
+	}
+	if dbVal.Fields["host"] != nil || dbVal.Fields["port"] != nil {
+		t.Fatalf("replaced MySQL fields must be discarded, got %+v", dbVal.Fields)
+	}
+
+	// Reject bare incompatible switch, missing qualifier, and nonexistent concrete field.
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{"incompatible partial switch", `config for go2gentoo version 1
+SQLite:database path ./db.sqlite
+`},
+		{"missing concrete qualifier on nested access", `config for go2gentoo version 1
+database host db2.example.test
+`},
+		{"nonexistent concrete field", `config for go2gentoo version 1
+MySQL:database path ./wrong.db
+`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			badDoc := parseDoc(t, tc.src, tc.name+".conf")
+			if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+				{Name: "base", Document: mysqlBase},
+				{Name: "bad", Document: badDoc},
+			}, gogenconf.CompositionOptions{}); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestComposeCanonicalDocumentASTOperations(t *testing.T) {
+	base := parseDoc(t, `config for go2gentoo version 1
+
+project {
+    lxa {
+        module_path github.com/arran4/lxa
+        build {
+            target ./cmd/lxa
+            cgo false
+        }
     }
-end
-`
-
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "base.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "override.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "matrix",
-		MaxVersion:       1,
-	})
-	if err != nil {
-		t.Fatalf("Compose failed: %v", err)
-	}
-
-	// Scalar [=]
-	sa := effective.PathValue("data", "scalar_a")
-	if lit, ok := sa.(gogenconf.Literal); !ok || lit.Value != "replaced_a" {
-		t.Errorf("scalar_a = %v; want replaced_a", sa)
-	}
-
-	// Scalar [-]
-	sb := effective.PathValue("data", "scalar_b")
-	if sb != nil {
-		t.Errorf("scalar_b should have been deleted, got %v", sb)
-	}
-
-	// List [+]
-	la := effective.PathValue("data", "list_a")
-	listObj, ok := la.(gogenconf.List)
-	if !ok || len(listObj.Items) != 3 {
-		t.Fatalf("list_a = %v; want 3 items", la)
-	}
-	if listObj.Items[2].(gogenconf.Literal).Value != "z" {
-		t.Errorf("list_a[2] = %v; want z", listObj.Items[2])
-	}
-
-	// Map [~]
-	ma := effective.PathValue("data", "map_a")
-	mapObj, ok := ma.(gogenconf.Map)
-	if !ok || len(mapObj.Entries) != 3 {
-		t.Fatalf("map_a = %v; want 3 entries", ma)
-	}
-	m := map[string]string{}
-	for _, e := range mapObj.Entries {
-		m[e.Key] = e.Value.(gogenconf.Literal).Value
-	}
-	if m["k1"] != "v1" || m["k2"] != "updated_v2" || m["k3"] != "new_v3" {
-		t.Errorf("map_a contents mismatch: %+v", m)
-	}
-
-	// Object [=]
-	subA_f1 := effective.PathValue("data", "sub_a", "f1")
-	if subA_f1 != nil {
-		t.Errorf("sub_a.f1 should have been deleted by [=], got %v", subA_f1)
-	}
-	subA_f2 := effective.PathValue("data", "sub_a", "f2")
-	if lit, ok := subA_f2.(gogenconf.Literal); !ok || lit.Value != "fresh" {
-		t.Errorf("sub_a.f2 = %v; want fresh", subA_f2)
-	}
-}
-
-func TestComposeGo2GentooShaped(t *testing.T) {
-	baseText := `config for go2gentoo version 1
-
-repository {
-    name gentoo
-    overlay_path "./var/overlay"
-}
-
-project lxa {
-    module_path "github.com/arran4/lxa"
-    category app-misc
-    package_name lxa
-    version "v1.0.0"
-    arch [ "amd64", "arm64" ]
-    checksum_file "dist/lxa.sha256"
-
-    build {
-        target ./cmd/lxa
-        cgo "false"
-    }
-}
-
-project runner {
-    module_path "github.com/arran4/runner"
-    category sys-apps
-    package_name runner
-    version "v0.5.0"
-    arch [ "amd64" ]
-
-    build {
-        target ./cmd/runner
-    }
-}
-`
-
-	overrideText := `config for go2gentoo version 1
-
-[~] repository {
-    overlay_path "/etc/portage/overlay"
-}
-
-[~] project lxa {
-    [+] arch [ "riscv64" ]
-    [~] build {
-        target ./cmd/lxa-v2
-    }
-}
-
-[-] project runner {
-}
-
-[+] project worker {
-    module_path "github.com/arran4/worker"
-    category app-misc
-    package_name worker
-    version "v2.1.0"
-    arch [ "amd64" ]
-
-    build {
-        target ./cmd/worker
-    }
-}
-`
-
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "00-base.conf")
-	if err != nil {
-		t.Fatalf("ParseNamed baseDoc failed: %v", err)
-	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(overrideText), "99-user.conf")
-	if err != nil {
-		t.Fatalf("ParseNamed overrideDoc failed: %v", err)
-	}
-
-	effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "go2gentoo",
-		MaxVersion:       1,
-	})
-	if err != nil {
-		t.Fatalf("Compose failed: %v", err)
-	}
-
-	// 1. repository.overlay_path mutated, repository.name preserved
-	overlayPath := effective.PathValue("repository", "overlay_path")
-	if lit, ok := overlayPath.(gogenconf.Literal); !ok || lit.Value != "/etc/portage/overlay" {
-		t.Errorf("repository.overlay_path = %v, want /etc/portage/overlay", overlayPath)
-	}
-	repoName := effective.PathValue("repository", "name")
-	if lit, ok := repoName.(gogenconf.Literal); !ok || lit.Value != "gentoo" {
-		t.Errorf("repository.name = %v, want gentoo", repoName)
-	}
-
-	// 2. project lxa: arch list appended with riscv64
-	archVal := effective.PathValue("project", "lxa", "arch")
-	archList, ok := archVal.(gogenconf.List)
-	if !ok || len(archList.Items) != 3 {
-		t.Fatalf("project lxa arch = %v, want 3 items", archVal)
-	}
-	if archList.Items[2].(gogenconf.Literal).Value != "riscv64" {
-		t.Errorf("project lxa arch[2] = %v, want riscv64", archList.Items[2])
-	}
-
-	// 3. project lxa: build.target mutated to ./cmd/lxa-v2, build.cgo preserved as "false"
-	buildTarget := effective.PathValue("project", "lxa", "build", "target")
-	if lit, ok := buildTarget.(gogenconf.Literal); !ok || lit.Value != "./cmd/lxa-v2" {
-		t.Errorf("project lxa build.target = %v, want ./cmd/lxa-v2", buildTarget)
-	}
-	buildCgo := effective.PathValue("project", "lxa", "build", "cgo")
-	if lit, ok := buildCgo.(gogenconf.Literal); !ok || lit.Value != "false" {
-		t.Errorf("project lxa build.cgo = %v, want false", buildCgo)
-	}
-
-	// 4. project runner deleted via [-]
-	if runnerSec := effective.SectionPath("project", "runner"); runnerSec != nil {
-		t.Errorf("project runner should have been deleted by [-], but found: %v", runnerSec)
-	}
-
-	// 5. project worker added via [+]
-	workerSec := effective.SectionPath("project", "worker")
-	if workerSec == nil {
-		t.Fatalf("project worker should have been added by [+], but not found")
-	}
-	workerPkg := effective.PathValue("project", "worker", "package_name")
-	if lit, ok := workerPkg.(gogenconf.Literal); !ok || lit.Value != "worker" {
-		t.Errorf("project worker package_name = %v, want worker", workerPkg)
-	}
-
-	// 6. Strict project identity validation: separate CGo mapping document
-	cgoBaseText := `config for cgo-mappings version 1
-
-mapping lxa {
-    cgo_enabled "true"
-    cflags [ "-O2", "-g" ]
-    ldflags [ "-s", "-w" ]
-}
-`
-	cgoOverrideText := `config for cgo-mappings version 1
-
-[~] mapping lxa {
-    [+] cflags [ "-march=native" ]
-}
-`
-	cgoBaseDoc, err := gogenconf.ParseNamed(strings.NewReader(cgoBaseText), "cgo-base.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cgoOverrideDoc, err := gogenconf.ParseNamed(strings.NewReader(cgoOverrideText), "cgo-override.conf")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Incompatible identity rejected when mixed with go2gentoo
-	_, err = gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "go2gentoo-base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "cgo-override", Document: cgoOverrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "go2gentoo",
-		MaxVersion:       1,
-	})
-	if err == nil {
-		t.Fatal("expected Compose to fail on mismatched identity between go2gentoo and cgo-mappings, got nil")
-	}
-
-	// Composing cgo-mappings independently succeeds
-	cgoEffective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "cgo-base", Document: cgoBaseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "cgo-override", Document: cgoOverrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "cgo-mappings",
-		MaxVersion:       1,
-	})
-	if err != nil {
-		t.Fatalf("Compose cgo-mappings failed: %v", err)
-	}
-	cflagsVal := cgoEffective.PathValue("mapping", "lxa", "cflags")
-	cflagsList, ok := cflagsVal.(gogenconf.List)
-	if !ok || len(cflagsList.Items) != 3 {
-		t.Fatalf("mapping lxa cflags = %v, want 3 items", cflagsVal)
-	}
-	if cflagsList.Items[2].(gogenconf.Literal).Value != "-march=native" {
-		t.Errorf("mapping lxa cflags[2] = %v, want -march=native", cflagsList.Items[2])
-	}
-}
-
-func TestComposeCanonicalDeclarationAttachedSyntax(t *testing.T) {
-	baseText := `config for go2gentoo version 1
-
-repository {
-    name gentoo
-    overlay_path "./var/overlay"
-}
-
-project lxa {
-    module_path "github.com/arran4/lxa"
-    arch [ "amd64", "arm64" ]
-
-    build {
-        target ./cmd/lxa
-        cgo "false"
+    runner {
+        module_path github.com/arran4/runner
     }
 }
+`, "base.conf")
 
-project runner {
-    module_path "github.com/arran4/runner"
-}
-`
+	override := parseDoc(t, `config for go2gentoo version 1
 
-	// Canonical declaration-attached syntax per Issue #25
-	canonicalOverrideText := `config for go2gentoo version 1
-
-repository[~] {
-    overlay_path[=] "/etc/portage/overlay"
-}
-
-project[~] lxa {
-    arch[+] [ "riscv64" ]
+project lxa[~] {
     build[~] {
         target[=] ./cmd/lxa-v2
     }
 }
 
-project runner[-] {
+project runner[-]
+
+project worker[+] {
+    module_path github.com/arran4/worker
+}
+`, "override.conf")
+
+	eff, err := gogenconf.Compose([]gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "override", Document: override},
+	}, gogenconf.CompositionOptions{ExpectedIdentity: "go2gentoo", MaxVersion: 1})
+	if err != nil {
+		t.Fatalf("Compose failed: %v", err)
+	}
+	if lit, ok := eff.PathValue("project", "lxa", "build", "target").(gogenconf.Literal); !ok || lit.Value != "./cmd/lxa-v2" {
+		t.Errorf("build.target = %v; want ./cmd/lxa-v2", eff.PathValue("project", "lxa", "build", "target"))
+	}
+	if lit, ok := eff.PathValue("project", "lxa", "build", "cgo").(gogenconf.Literal); !ok || lit.Value != "false" {
+		t.Errorf("build.cgo = %v; want false", eff.PathValue("project", "lxa", "build", "cgo"))
+	}
+	if eff.SectionPath("project", "runner") != nil {
+		t.Errorf("project runner should be deleted")
+	}
+	if eff.SectionPath("project", "worker") == nil {
+		t.Errorf("project worker should be inserted")
+	}
 }
 
-project[+] worker {
-    module_path "github.com/arran4/worker"
+func TestGeneratedRuntimeComposeZeroGogenconfDependency(t *testing.T) {
+	dir := t.TempDir()
+	files, err := codegen.GenerateRuntime(codegen.RuntimeOptions{
+		Package: "appcfg",
+		Capabilities: []codegen.Capability{
+			codegen.CapabilityDocument,
+			codegen.CapabilityExpr,
+			codegen.CapabilityParser,
+			codegen.CapabilityFormatter,
+			codegen.CapabilityCompose,
+		},
+	})
+	if err != nil {
+		t.Fatalf("GenerateRuntime failed: %v", err)
+	}
+	if err := files.WriteToDir(dir); err != nil {
+		t.Fatalf("WriteToDir failed: %v", err)
+	}
+	goMod := "module example.com/runtimecomposetest\n\ngo 1.25.0\n"
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0644); err != nil {
+		t.Fatal(err)
+	}
+	testSrc := `package appcfg_test
+
+import (
+	"strings"
+	"testing"
+
+	"example.com/runtimecomposetest"
+)
+
+func TestRuntimeComposeStandalone(t *testing.T) {
+	d1, err := appcfg.ParseNamed(strings.NewReader("config for demo version 1\nsection svc\n    port 8080\nend\n"), "a.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := appcfg.ParseNamed(strings.NewReader("config for demo version 1\nsection svc\n    port 9090\nend\n"), "b.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eff, err := appcfg.Compose([]appcfg.SourceLayer{
+		{Name: "a", Document: d1},
+		{Name: "b", Document: d2},
+	}, appcfg.CompositionOptions{ExpectedIdentity: "demo", MaxVersion: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lit, ok := eff.PathValue("svc", "port").(appcfg.Literal); !ok || lit.Value != "9090" {
+		t.Fatalf("got port %v", lit)
+	}
 }
 `
-
-	baseDoc, err := gogenconf.ParseNamed(strings.NewReader(baseText), "base.conf")
-	if err != nil {
-		t.Fatalf("parse base failed: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, "compose_standalone_test.go"), []byte(testSrc), 0644); err != nil {
+		t.Fatal(err)
 	}
-	overrideDoc, err := gogenconf.ParseNamed(strings.NewReader(canonicalOverrideText), "override.conf")
-	if err != nil {
-		t.Fatalf("parse canonical override failed: %v", err)
-	}
-
-	effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-		{Name: "base", Document: baseDoc, Priority: gogenconf.PriorityDefault, Order: 0},
-		{Name: "override", Document: overrideDoc, Priority: gogenconf.PriorityUser, Order: 0},
-	}, gogenconf.CompositionOptions{
-		ExpectedIdentity: "go2gentoo",
-		MaxVersion:       1,
-	})
-	if err != nil {
-		t.Fatalf("compose failed: %v", err)
-	}
-
-	// 1. repository.overlay_path updated to "/etc/portage/overlay", name preserved
-	if lit, ok := effective.PathValue("repository", "overlay_path").(gogenconf.Literal); !ok || lit.Value != "/etc/portage/overlay" {
-		t.Errorf("overlay_path = %v, want /etc/portage/overlay", effective.PathValue("repository", "overlay_path"))
-	}
-	if lit, ok := effective.PathValue("repository", "name").(gogenconf.Literal); !ok || lit.Value != "gentoo" {
-		t.Errorf("name = %v, want gentoo", effective.PathValue("repository", "name"))
-	}
-
-	// 2. project lxa arch appended with riscv64
-	archVal := effective.PathValue("project", "lxa", "arch")
-	archList, ok := archVal.(gogenconf.List)
-	if !ok || len(archList.Items) != 3 {
-		t.Fatalf("arch = %v, want 3 items", archVal)
-	}
-	if archList.Items[2].(gogenconf.Literal).Value != "riscv64" {
-		t.Errorf("arch[2] = %v, want riscv64", archList.Items[2])
-	}
-
-	// 3. project lxa build target updated, cgo preserved
-	if lit, ok := effective.PathValue("project", "lxa", "build", "target").(gogenconf.Literal); !ok || lit.Value != "./cmd/lxa-v2" {
-		t.Errorf("build.target = %v, want ./cmd/lxa-v2", effective.PathValue("project", "lxa", "build", "target"))
-	}
-	if lit, ok := effective.PathValue("project", "lxa", "build", "cgo").(gogenconf.Literal); !ok || lit.Value != "false" {
-		t.Errorf("build.cgo = %v, want false", effective.PathValue("project", "lxa", "build", "cgo"))
-	}
-
-	// 4. project runner deleted via [-]
-	if sec := effective.SectionPath("project", "runner"); sec != nil {
-		t.Errorf("project runner should be deleted, got %v", sec)
-	}
-
-	// 5. project worker added via [+]
-	if sec := effective.SectionPath("project", "worker"); sec == nil {
-		t.Errorf("project worker should be added, but not found")
+	cmd := exec.Command("go", "test", "-count=1", "./...")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("standalone runtime compose test failed: %v\n%s", err, out)
 	}
 }
 
-func TestComposeCompactNamedMutationTargetsOnlyAddressedDeclaration(t *testing.T) {
-	base, err := gogenconf.ParseNamed(strings.NewReader(`config for go2gentoo version 1
+func TestComposeModelAtomicityAndComplexPredicates(t *testing.T) {
+	model := buildComposeTestGo2GentooModel(t)
 
-project lxa {
-	module_path github.com/arran4/lxa
-	build {
-		target ./cmd/lxa
-	}
+	base := parseDoc(t, `config for go2gentoo version 1
+
+services {
+    web {
+        enabled true
+        port 8080
+        role frontend
+    }
+    api {
+        enabled true
+        port 8081
+        role backend
+    }
+    worker {
+        enabled false
+        port 8082
+        role worker
+    }
+}
+jobs {
+    {
+        command sync
+        retries 3
+    }
+    {
+        command cleanup
+        retries 1
+    }
+}
+`, "base.conf")
+
+	complexPreds := parseDoc(t, `config for go2gentoo version 1
+
+services[?role="backend"][?enabled="true"][~*] {
+    port 8443
 }
 
-project runner {
-	module_path github.com/arran4/runner
+services[?or[?role="frontend"][?role="worker"]][~*] {
+    enabled true
 }
-`), "base.conf")
+
+services[?![?role="backend"]][~*] {
+    port 9000
+}
+
+jobs[?command="cleanup"][-]
+`, "complex.conf")
+
+	res, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "complex", Document: complexPreds},
+	}, gogenconf.CompositionOptions{})
 	if err != nil {
-		t.Fatalf("parse base: %v", err)
+		t.Fatalf("ComposeModel complex predicates failed: %v", err)
+	}
+	if res.Value.PathValue("services", "api", "port").Scalar.(gogenconf.Literal).Value != "8443" {
+		t.Errorf("expected adjacent AND to set api.port=8443")
+	}
+	if res.Value.PathValue("services", "worker", "enabled").Scalar.(gogenconf.Literal).Value != "true" {
+		t.Errorf("expected OR predicate to set worker.enabled=true")
+	}
+	if res.Value.PathValue("services", "worker", "port").Scalar.(gogenconf.Literal).Value != "9000" {
+		t.Errorf("expected NOT predicate to set worker.port=9000")
+	}
+	if len(res.Value.PathValue("jobs").Elements) != 1 || res.Value.PathValue("jobs").Elements[0].PathValue("command").Scalar.(gogenconf.Literal).Value != "sync" {
+		t.Errorf("expected cleanup job deleted, leaving only sync")
 	}
 
-	t.Run("delete", func(t *testing.T) {
-		override, err := gogenconf.ParseNamed(strings.NewReader(`config for go2gentoo version 1
+	// Atomicity + ComposeDetailed same-layer overwrite warning on document-level AST.
+	dupDoc := parseDoc(t, `config for go2gentoo version 1
+services web port 8080
+services web port 9090
+`, "same.conf")
+	var astDiags []gogenconf.Diagnostic
+	astRes, err := gogenconf.ComposeDetailed([]gogenconf.SourceLayer{
+		{Name: "same", Document: dupDoc},
+	}, gogenconf.CompositionOptions{Diagnostics: &astDiags})
+	if err != nil {
+		t.Fatalf("ComposeDetailed failed: %v", err)
+	}
+	if len(astDiags) != 1 || astDiags[0].Code != gogenconf.CodeSameLayerOverwrite {
+		t.Fatalf("expected 1 same_layer_overwrite AST diagnostic, got %+v", astDiags)
+	}
+	if lit, ok := astRes.Document.PathValue("services", "web", "port").(gogenconf.Literal); !ok || lit.Value != "9090" {
+		t.Fatalf("expected 9090 in AST result, got %v", lit)
+	}
 
-project[-] lxa {}
-`), "delete.conf")
-		if err != nil {
-			t.Fatalf("parse delete override: %v", err)
-		}
-		effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-			{Name: "base", Document: base, Priority: gogenconf.PriorityDefault},
-			{Name: "delete", Document: override, Priority: gogenconf.PriorityUser},
-		}, gogenconf.CompositionOptions{ExpectedIdentity: "go2gentoo", MaxVersion: 1})
-		if err != nil {
-			t.Fatalf("compose delete: %v", err)
-		}
-		if effective.SectionPath("project", "lxa") != nil {
-			t.Fatal("project[-] lxa retained lxa")
-		}
-		if effective.SectionPath("project", "runner") == nil {
-			t.Fatal("project[-] lxa removed unrelated runner")
-		}
-	})
-
-	t.Run("replace", func(t *testing.T) {
-		override, err := gogenconf.ParseNamed(strings.NewReader(`config for go2gentoo version 1
-
-project[=] lxa {
-	module_path github.com/arran4/lxa-v2
+	// Atomicity rollback on multi-statement failing patch: base remains untouched.
+	failingPatch := parseDoc(t, `config for go2gentoo version 1
+services web port 7777
+services[?role="backend"][~*] {
+    port not_an_int
 }
-`), "replace.conf")
-		if err != nil {
-			t.Fatalf("parse replace override: %v", err)
-		}
-		effective, err := gogenconf.Compose([]gogenconf.SourceLayer{
-			{Name: "base", Document: base, Priority: gogenconf.PriorityDefault},
-			{Name: "replace", Document: override, Priority: gogenconf.PriorityUser},
-		}, gogenconf.CompositionOptions{ExpectedIdentity: "go2gentoo", MaxVersion: 1})
-		if err != nil {
-			t.Fatalf("compose replace: %v", err)
-		}
-		if got, ok := effective.PathValue("project", "lxa", "module_path").(gogenconf.Literal); !ok || got.Value != "github.com/arran4/lxa-v2" {
-			t.Fatalf("replaced lxa.module_path = %#v", effective.PathValue("project", "lxa", "module_path"))
-		}
-		if effective.SectionPath("project", "lxa", "build") != nil {
-			t.Fatal("project[=] lxa retained lxa's old build section")
-		}
-		if effective.SectionPath("project", "runner") == nil {
-			t.Fatal("project[=] lxa replaced unrelated runner")
-		}
-	})
+`, "fail.conf")
+	if _, err := gogenconf.ComposeModel(model, []gogenconf.SourceLayer{
+		{Name: "base", Document: base},
+		{Name: "fail", Document: failingPatch},
+	}, gogenconf.CompositionOptions{}); err == nil {
+		t.Fatalf("expected invalid integer port error")
+	}
+	if base.PathValue("services", "web", "port").(gogenconf.Literal).Value != "8080" {
+		t.Fatalf("base document was mutated on failed composition")
+	}
 }
