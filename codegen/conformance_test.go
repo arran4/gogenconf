@@ -357,3 +357,85 @@ func TestConformanceCloneExpr(t *testing.T) {
 		t.Fatal("CloneExpr(nil) != nil")
 	}
 }
+
+func TestConformanceMutationSyntax(t *testing.T) {
+	inputs := []string{
+		`config for lxa version 1
+
+project lxa[~] {
+    build {
+        target[=] ./cmd/lxa
+    }
+    arch[+] "riscv64"
+    deprecated[-]
+}
+`,
+		`config for app version 1
+
+services[?role="backend"][~*] {
+    enabled false
+}
+
+services web[?role="frontend"][+~] {
+    enabled false
+}
+
+services web[-]
+`,
+		`config_version 1
+
+server[=] {
+    host[~] localhost
+    port[+] 8080
+    legacy[-]
+}
+`,
+	}
+
+	for i, input := range inputs {
+		canonDoc, err := gogenconf.ParseNamed(strings.NewReader(input), "canon.conf")
+		if err != nil {
+			t.Fatalf("case %d: canonical parse failed: %v", i, err)
+		}
+		genDoc, err := rf.ParseNamed(strings.NewReader(input), "gen.conf")
+		if err != nil {
+			t.Fatalf("case %d: generated runtime parse failed: %v", i, err)
+		}
+
+		canonOut := gogenconf.Format(canonDoc)
+		genOut := rf.Format(genDoc)
+		if canonOut != genOut {
+			t.Fatalf("case %d: formatted output divergence:\ncanon:\n%s\ngen:\n%s", i, canonOut, genOut)
+		}
+
+		// Re-parse formatted outputs
+		canonRT, err := gogenconf.ParseNamed(strings.NewReader(canonOut), "canon_rt.conf")
+		if err != nil {
+			t.Fatalf("case %d: canon re-parse failed: %v", i, err)
+		}
+		genRT, err := rf.ParseNamed(strings.NewReader(genOut), "gen_rt.conf")
+		if err != nil {
+			t.Fatalf("case %d: gen re-parse failed: %v", i, err)
+		}
+
+		if gogenconf.Format(canonRT) != rf.Format(genRT) {
+			t.Fatalf("case %d: roundtrip formatted output divergence", i)
+		}
+	}
+
+	// Superseded ancestor/prefix/query-only syntax must fail identically in both.
+	rejected := []string{
+		"config for lxa version 1\nproject[~] lxa {\n}\n",
+		"config for lxa version 1\n[~] project lxa {\n}\n",
+		"config for app version 1\njobs[?command=\"sync\"] {\n    retries 5\n}\n",
+		"config for app version 1\nservices[~*][?role=\"backend\"] {\n}\n",
+	}
+	for _, bad := range rejected {
+		if _, err := gogenconf.ParseNamed(strings.NewReader(bad), "bad.conf"); err == nil {
+			t.Fatalf("canonical parser accepted rejected syntax: %s", bad)
+		}
+		if _, err := rf.ParseNamed(strings.NewReader(bad), "bad.conf"); err == nil {
+			t.Fatalf("runtime parser accepted rejected syntax: %s", bad)
+		}
+	}
+}
