@@ -202,9 +202,24 @@ using explicit typed calls, with no reflection-based struct population. The
 optional `lookup` supplies legacy environment fallbacks described by the schema.
 Authored values take precedence over environment fallbacks, then schema defaults;
 transient defaults inserted by enrichment retain that distinction until persisted.
-Supported static mappings are deliberately narrow: `string`, `[]byte`, `[]string`
-(the application registers its list semantics), and runtime-only `bool` fields.
-Invalid/ambiguous mappings fail generation or compilation.
+Supported static mappings include scalar Go numerics (with width checks),
+`bool`, `string`, `[]byte`, `time.Duration`, optional pointers, ordered lists,
+and typed maps. Invalid/ambiguous mappings fail generation or compilation.
+
+Schema fields may also select an application-owned parser with descriptive
+metadata such as `parser "custom_rule_ast"`. Generation maps that name
+deterministically to a typed option (for example,
+`WithCustomRuleAst(CustomRuleAstFunc)`), or Go-first schema discovery binds
+explicitly registered custom parsers/formatters/initialisers with field-level
+overrides taking precedence over type-level registrations. Custom parsers receive
+bounded expression text (65536-byte limit) and source spans without plugin
+loading or runtime reflection. Application parsers are responsible for their own
+explicit inverse formatting contract.
+
+The generated binder's `Resolve(ctx, doc, registry, lookup)` remains compatible
+for schemas without parser-backed fields. Parser-backed values are supplied
+through `Load` options or explicit Go-first parser registrations so ordinary
+callers do not manipulate the unresolved AST.
 
 ```text
 config file → Document / Expr → Schema + migrations + enrichment
