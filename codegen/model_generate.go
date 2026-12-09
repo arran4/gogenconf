@@ -29,18 +29,30 @@ func GenerateFromModel(model *m.Model, opts Options) ([]byte, error) {
 	}
 	rtImport := opts.LibraryImport
 	rtAlias := "gogenconf"
-	if opts.RuntimeImport != "" {
+	rtQual := "gogenconf."
+	if opts.SamePackageRuntime {
+		rtImport = ""
+		rtAlias = ""
+		rtQual = ""
+	} else if opts.RuntimeImport != "" {
 		rtImport = opts.RuntimeImport
 		rtAlias = "nativeconfig"
+		rtQual = "nativeconfig."
+	}
+
+	usedAlias := map[string]bool{"context": true, "errors": true, "fmt": true, "os": true, "reflect": true, "strconv": true, "strings": true, "time": true}
+	if rtAlias != "" {
+		usedAlias[rtAlias] = true
 	}
 
 	mg := &modelGenerator{
 		model:     model,
 		opts:      opts,
 		rtAlias:   rtAlias,
+		rtQual:    rtQual,
 		rtImport:  rtImport,
 		imports:   map[string]string{}, // importPath -> alias
-		usedAlias: map[string]bool{rtAlias: true, "context": true, "errors": true, "fmt": true, "os": true, "reflect": true, "strconv": true, "strings": true, "time": true},
+		usedAlias: usedAlias,
 		structIDs: map[*m.TypeModel]string{},
 		ifaceIDs:  map[*m.TypeModel]string{},
 	}
@@ -60,6 +72,7 @@ type modelGenerator struct {
 	model     *m.Model
 	opts      Options
 	rtAlias   string
+	rtQual    string
 	rtImport  string
 	qual      string
 	imports   map[string]string
@@ -292,7 +305,9 @@ func (mg *modelGenerator) render() ([]byte, error) {
 	p("\t\"strconv\"\n")
 	p("\t\"strings\"\n")
 	p("\t\"time\"\n")
-	p("\n\t%s %q\n", mg.rtAlias, mg.rtImport)
+	if mg.rtAlias != "" {
+		p("\n\t%s %q\n", mg.rtAlias, mg.rtImport)
+	}
 	if mg.opts.ConfigImport != "" {
 		p("\truntimeconfig %q\n", mg.opts.ConfigImport)
 	}
@@ -309,7 +324,7 @@ func (mg *modelGenerator) render() ([]byte, error) {
 	p("var (\n\t_ = errors.New\n\t_ = os.LookupEnv\n\t_ = strconv.IntSize\n\t_ = strings.Join\n\t_ = time.Second\n)\n\n")
 	p("var _ encoding.TextUnmarshaler\n\n")
 
-	if mg.opts.ConfigImport == "" {
+	if mg.opts.ConfigImport == "" && !mg.opts.SkipModel {
 		mg.emitModelTypes(&b)
 	}
 	mg.emitModelBinders(&b)
@@ -351,7 +366,7 @@ func (mg *modelGenerator) emitModelTypes(b *bytes.Buffer) {
 			}
 			fieldType := mg.fullGoType(f.Type)
 			if f.Policy == m.ProviderBacked {
-				fieldType = mg.rtAlias + ".Provider[" + fieldType + "]"
+				fieldType = mg.rtQual + "Provider[" + fieldType + "]"
 			}
 			p("\t%s %s\n", f.GoName, fieldType)
 		}
@@ -367,15 +382,15 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 	rootGoType := mg.resolveTypeExpr(mg.model.Root.GoType, mg.model.Root.ImportPath)
 
 	p("// Bind resolves an unresolved native Document into %s without runtime reflection.\n", rootGoType)
-	p("func Bind(ctx context.Context, d *%s.Document, r *%s.Registry, lookup %s.LookupEnv) (%s, error) {\n", mg.rtAlias, mg.rtAlias, mg.rtAlias, rootGoType)
+	p("func Bind(ctx context.Context, d *%sDocument, r *%sRegistry, lookup %sLookupEnv) (%s, error) {\n", mg.rtQual, mg.rtQual, mg.rtQual, rootGoType)
 	p("\tvar zero %s\n", rootGoType)
 	p("\tif d == nil {\n\t\treturn zero, fmt.Errorf(\"nil document\")\n\t}\n")
 	if mg.model.Version > 0 {
 		p("\tif d.HasVersion && d.Version > %d {\n\t\treturn zero, fmt.Errorf(\"configuration version %%d exceeds supported version %d\", d.Version)\n\t}\n", mg.model.Version, mg.model.Version)
 	}
-	p("\tif r == nil {\n\t\tvar err error\n\t\tr, err = %s.NewStandardRegistry()\n\t\tif err != nil {\n\t\t\treturn zero, fmt.Errorf(\"standard registry: %%w\", err)\n\t\t}\n\t}\n", mg.rtAlias)
+	p("\tif r == nil {\n\t\tvar err error\n\t\tr, err = %sNewStandardRegistry()\n\t\tif err != nil {\n\t\t\treturn zero, fmt.Errorf(\"standard registry: %%w\", err)\n\t\t}\n\t}\n", mg.rtQual)
 	p("\tif lookup == nil {\n\t\tlookup = os.LookupEnv\n\t}\n")
-	p("\tsec := normalizeBindSection(&%s.Section{Items: d.Items, Sections: d.Sections})\n", mg.rtAlias)
+	p("\tsec := normalizeBindSection(&%sSection{Items: d.Items, Sections: d.Sections})\n", mg.rtQual)
 	rootID := mg.structIDs[mg.model.Root]
 	p("\tout, err := bind_%s(ctx, sec, \"\", r, lookup)\n", rootID)
 	p("\tif err != nil {\n\t\treturn zero, err\n\t}\n")
@@ -383,18 +398,18 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 	p("\tif v, ok := any(&out).(interface{ ValidateConfig() error }); ok {\n\t\tif err := v.ValidateConfig(); err != nil {\n\t\t\treturn zero, fmt.Errorf(\"validate config: %%w\", err)\n\t\t}\n\t}\n")
 	p("\treturn out, nil\n}\n\n")
 
-	p(`func normalizeBindSection(src *%s.Section) *%s.Section {
+	b.WriteString(strings.ReplaceAll(`func normalizeBindSection(src *__RT__Section) *__RT__Section {
 	if src == nil {
 		return nil
 	}
-	out := &%s.Section{
+	out := &__RT__Section{
 		Name:          src.Name,
 		TypeQualifier: src.TypeQualifier,
 		Brace:         src.Brace,
 		EmptyBrace:    src.EmptyBrace,
 		Span:          src.Span,
 	}
-	findChild := func(parent *%s.Section, name string) *%s.Section {
+	findChild := func(parent *__RT__Section, name string) *__RT__Section {
 		for _, s := range parent.Sections {
 			if s.Name == name {
 				return s
@@ -404,7 +419,7 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 	}
 	for _, it := range src.Items {
 		switch v := it.(type) {
-		case %s.Entry:
+		case __RT__Entry:
 			if v.Anonymous || len(v.Path) <= 1 {
 				out.Items = append(out.Items, v)
 				continue
@@ -414,7 +429,7 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 				seg := v.Path[i]
 				child := findChild(curr, seg.Name)
 				if child == nil {
-					child = &%s.Section{Name: seg.Name, TypeQualifier: seg.TypeQualifier, Brace: true, Span: seg.Span}
+					child = &__RT__Section{Name: seg.Name, TypeQualifier: seg.TypeQualifier, Brace: true, Span: seg.Span}
 					curr.Sections = append(curr.Sections, child)
 					curr.Items = append(curr.Items, child)
 				} else if seg.TypeQualifier != "" {
@@ -423,13 +438,13 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 				curr = child
 			}
 			leaf := v.Path[len(v.Path)-1]
-			curr.Items = append(curr.Items, %s.Entry{
+			curr.Items = append(curr.Items, __RT__Entry{
 				Key:           leaf.Name,
 				TypeQualifier: leaf.TypeQualifier,
 				Value:         v.Value,
 				Span:          v.Span,
 			})
-		case *%s.Section:
+		case *__RT__Section:
 			if v.Name == "" {
 				out.Sections = append(out.Sections, normalizeBindSection(v))
 				out.Items = append(out.Items, normalizeBindSection(v))
@@ -440,11 +455,11 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 				// Replace only if slice-like anonymous children; otherwise merge items sequentially.
 				hasAnon := v.EmptyBrace
 				for _, ci := range norm.Items {
-					if ent, ok := ci.(%s.Entry); ok && ent.Anonymous {
+					if ent, ok := ci.(__RT__Entry); ok && ent.Anonymous {
 						hasAnon = true
 						break
 					}
-					if cs, ok := ci.(*%s.Section); ok && cs.Name == "" {
+					if cs, ok := ci.(*__RT__Section); ok && cs.Name == "" {
 						hasAnon = true
 						break
 					}
@@ -467,7 +482,7 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 						}
 					}
 					for ii, ei := range out.Items {
-						if es, ok := ei.(*%s.Section); ok && es.Name == v.Name {
+						if es, ok := ei.(*__RT__Section); ok && es.Name == v.Name {
 							out.Items[ii] = existing
 							break
 						}
@@ -482,7 +497,7 @@ func (mg *modelGenerator) emitModelBinders(b *bytes.Buffer) {
 	return out
 }
 
-`, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias, mg.rtAlias)
+`, "__RT__", mg.rtQual))
 
 	for _, tm := range mg.structOrder {
 		mg.emitStructBinder(b, tm)
@@ -497,8 +512,8 @@ func (mg *modelGenerator) emitStructBinder(b *bytes.Buffer, tm *m.TypeModel) {
 	sid := mg.structIDs[tm]
 	structGoType := mg.resolveTypeExpr(tm.GoType, tm.ImportPath)
 
-	p("func bind_%s(ctx context.Context, sec *%s.Section, pathPrefix string, r *%s.Registry, lookup %s.LookupEnv) (%s, error) {\n",
-		sid, mg.rtAlias, mg.rtAlias, mg.rtAlias, structGoType)
+	p("func bind_%s(ctx context.Context, sec *%sSection, pathPrefix string, r *%sRegistry, lookup %sLookupEnv) (%s, error) {\n",
+		sid, mg.rtQual, mg.rtQual, mg.rtQual, structGoType)
 	if initSpec := mg.model.EffectiveInitializer(nil, tm); initSpec != nil {
 		fn := mg.qualifyFuncRef(initSpec.ImportPath, initSpec.FuncName, initSpec.FuncRef)
 		if initSpec.ReturnsError {
@@ -539,16 +554,16 @@ func (mg *modelGenerator) emitStructFieldBinding(b *bytes.Buffer, f m.FieldModel
 	p("\t\tfound_%d := false\n", idx)
 	p("\t\tfPath_%d := %s\n", idx, keyLit)
 	p("\t\tif pathPrefix != \"\" {\n\t\t\tfPath_%d = pathPrefix + \".\" + %s\n\t\t}\n", idx, keyLit)
-	p("\t\tvar ent_%d *%s.Entry\n", idx, mg.rtAlias)
-	p("\t\tvar sub_%d *%s.Section\n", idx, mg.rtAlias)
+	p("\t\tvar ent_%d *%sEntry\n", idx, mg.rtQual)
+	p("\t\tvar sub_%d *%sSection\n", idx, mg.rtQual)
 	p("\t\t_ = ent_%d\n\t\t_ = sub_%d\n", idx, idx)
 	p("\t\tfor _, item := range sec.Items {\n")
 	p("\t\t\tswitch v := item.(type) {\n")
-	p("\t\t\tcase %s.Entry:\n", mg.rtAlias)
+	p("\t\t\tcase %sEntry:\n", mg.rtQual)
 	p("\t\t\t\tent := v\n")
 	p("\t\t\t\tif !ent.Anonymous && (%s) {\n\t\t\t\t\tent_%d = &ent\n\t\t\t\t\tsub_%d = nil\n\t\t\t\t\tfound_%d = true\n\t\t\t\t}\n",
 		strings.Join(entConds, " || "), idx, idx, idx)
-	p("\t\t\tcase *%s.Section:\n", mg.rtAlias)
+	p("\t\t\tcase *%sSection:\n", mg.rtQual)
 	p("\t\t\t\tsub := v\n")
 	p("\t\t\t\tif %s {\n\t\t\t\t\tsub_%d = sub\n\t\t\t\t\tent_%d = nil\n\t\t\t\t\tfound_%d = true\n\t\t\t\t}\n",
 		strings.Join(secConds, " || "), idx, idx, idx)
@@ -562,16 +577,16 @@ func (mg *modelGenerator) emitStructFieldBinding(b *bytes.Buffer, f m.FieldModel
 			p(" && ev != \"\"")
 		}
 		p(" {\n")
-		p("\t\t\t\teTmp := %s.Entry{Key: %s, Value: %s.Literal{Value: ev}}\n", mg.rtAlias, keyLit, mg.rtAlias)
+		p("\t\t\t\teTmp := %sEntry{Key: %s, Value: %sLiteral{Value: ev}}\n", mg.rtQual, keyLit, mg.rtQual)
 		p("\t\t\t\tent_%d = &eTmp\n\t\t\t\tfound_%d = true\n", idx, idx)
 		p("\t\t\t}\n\t\t}\n")
 	}
 
 	if f.Default != nil {
-		exCode, err := expressionWithPkg(f.Default, mg.rtAlias)
+		exCode, err := expressionWithPkg(f.Default, strings.TrimSuffix(mg.rtQual, "."))
 		if err == nil {
 			p("\t\tif !found_%d {\n", idx)
-			p("\t\t\teDef := %s.Entry{Key: %s, Value: %s, Defaulted: true}\n", mg.rtAlias, keyLit, exCode)
+			p("\t\t\teDef := %sEntry{Key: %s, Value: %s, Defaulted: true}\n", mg.rtQual, keyLit, exCode)
 			p("\t\t\tent_%d = &eDef\n\t\t\tfound_%d = true\n", idx, idx)
 			p("\t\t}\n")
 		}
@@ -646,12 +661,12 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%s\tidx_%d := 0\n", ind, depth)
 		p("%s\tfor _, elItem := range %s.Items {\n", ind, secVar)
 		p("%s\t\tswitch el := elItem.(type) {\n", ind)
-		p("%s\t\tcase %s.Entry:\n", ind, mg.rtAlias)
+		p("%s\t\tcase %sEntry:\n", ind, mg.rtQual)
 		p("%s\t\t\tif !el.Anonymous {\n%s\t\t\t\tcontinue\n%s\t\t\t}\n", ind, ind, ind)
 		p("%s\t\t\tePath := fmt.Sprintf(\"%%s[%%d]\", %s, idx_%d)\n", ind, pathVar, depth)
 		p("%s\t\t\teCopy := el\n", ind)
 		p("%s\t\t\t_ = eCopy\n", ind)
-		p("%s\t\t\tvar emptySec *%s.Section\n", ind, mg.rtAlias)
+		p("%s\t\t\tvar emptySec *%sSection\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = emptySec\n", ind)
 		elemVar := fmt.Sprintf("%s_el_%d", destVar, depth)
 		if unwrapPtr(tm.ElemType).Kind == m.KindScalar || unwrapPtr(tm.ElemType).Kind == m.KindPointer {
@@ -661,9 +676,9 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 			p("%s\t\t\treturn out, fmt.Errorf(\"%%s: expected structured block element\", ePath)\n", ind)
 		}
 		p("%s\t\t\tidx_%d++\n", ind, depth)
-		p("%s\t\tcase *%s.Section:\n", ind, mg.rtAlias)
+		p("%s\t\tcase *%sSection:\n", ind, mg.rtQual)
 		p("%s\t\t\tePath := fmt.Sprintf(\"%%s[%%d]\", %s, idx_%d)\n", ind, pathVar, depth)
-		p("%s\t\t\tvar nilEnt *%s.Entry\n", ind, mg.rtAlias)
+		p("%s\t\t\tvar nilEnt *%sEntry\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = nilEnt\n", ind)
 		if fBase := unwrapPtr(tm.ElemType); fBase != nil && fBase.Kind != m.KindScalar {
 			elemSecVar := fmt.Sprintf("%s_els_%d", destVar, depth)
@@ -678,22 +693,22 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%s} else if %s != nil && %s.Value != nil {\n", ind, entVar, entVar)
 		if unwrapPtr(tm.ElemType).Kind == m.KindScalar {
 			p("%s\tswitch lv := %s.Value.(type) {\n", ind, entVar)
-			p("%s\tcase %s.List:\n", ind, mg.rtAlias)
+			p("%s\tcase %sList:\n", ind, mg.rtQual)
 			p("%s\t\tfor li, lItem := range lv.Items {\n", ind)
 			p("%s\t\t\tePath := fmt.Sprintf(\"%%s[%%d]\", %s, li)\n", ind, pathVar)
-			p("%s\t\t\teItem := %s.Entry{Value: lItem, Span: %s.SpanOf(lItem)}\n", ind, mg.rtAlias, mg.rtAlias)
-			p("%s\t\t\tvar emptySec *%s.Section\n", ind, mg.rtAlias)
+			p("%s\t\t\teItem := %sEntry{Value: lItem, Span: %sSpanOf(lItem)}\n", ind, mg.rtQual, mg.rtQual)
+			p("%s\t\t\tvar emptySec *%sSection\n", ind, mg.rtQual)
 			p("%s\t\t\t_ = emptySec\n", ind)
 			listElemVar := fmt.Sprintf("%s_lel_%d", destVar, depth)
 			mg.emitDecodeType(b, listElemVar, tm.ElemType, ownerField, "(&eItem)", "emptySec", "ePath", sensitive, depth+3)
 			p("%s\t\t\t%s = append(%s, %s)\n", ind, destVar, destVar, listElemVar)
 			p("%s\t\t}\n", ind)
 			p("%s\tdefault:\n", ind)
-			p("%s\t\tif lit, ok := %s.Value.(%s.Literal); ok {\n", ind, entVar, mg.rtAlias)
+			p("%s\t\tif lit, ok := %s.Value.(%sLiteral); ok {\n", ind, entVar, mg.rtQual)
 			p("%s\t\t\tfor li, part := range strings.Split(lit.Value, \",\") {\n", ind)
 			p("%s\t\t\t\tePath := fmt.Sprintf(\"%%s[%%d]\", %s, li)\n", ind, pathVar)
-			p("%s\t\t\t\teItem := %s.Entry{Value: %s.Literal{Value: strings.TrimSpace(part)}, Span: %s.Span}\n", ind, mg.rtAlias, mg.rtAlias, entVar)
-			p("%s\t\t\t\tvar emptySec *%s.Section\n", ind, mg.rtAlias)
+			p("%s\t\t\t\teItem := %sEntry{Value: %sLiteral{Value: strings.TrimSpace(part)}, Span: %s.Span}\n", ind, mg.rtQual, mg.rtQual, entVar)
+			p("%s\t\t\t\tvar emptySec *%sSection\n", ind, mg.rtQual)
 			p("%s\t\t\t\t_ = emptySec\n", ind)
 			csvElemVar := fmt.Sprintf("%s_cel_%d", destVar, depth)
 			mg.emitDecodeType(b, csvElemVar, tm.ElemType, ownerField, "(&eItem)", "emptySec", "ePath", sensitive, depth+4)
@@ -714,7 +729,7 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%sif %s != nil {\n", ind, secVar)
 		p("%s\tfor _, mItem := range %s.Items {\n", ind, secVar)
 		p("%s\t\tswitch mv := mItem.(type) {\n", ind)
-		p("%s\t\tcase %s.Entry:\n", ind, mg.rtAlias)
+		p("%s\t\tcase %sEntry:\n", ind, mg.rtQual)
 		p("%s\t\t\tif mv.Anonymous {\n%s\t\t\t\tcontinue\n%s\t\t\t}\n", ind, ind, ind)
 		p("%s\t\t\tmKeyPath := %s + \".\" + mv.Key\n", ind, pathVar)
 		mkVar := fmt.Sprintf("mk_%d", depth)
@@ -722,7 +737,7 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%s\t\t\t_ = %s\n", ind, mkVar)
 		p("%s\t\t\tmCopy := mv\n", ind)
 		p("%s\t\t\t_ = mCopy\n", ind)
-		p("%s\t\t\tvar emptySec *%s.Section\n", ind, mg.rtAlias)
+		p("%s\t\t\tvar emptySec *%sSection\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = emptySec\n", ind)
 		if unwrapPtr(tm.ElemType).Kind == m.KindScalar || unwrapPtr(tm.ElemType).Kind == m.KindPointer {
 			valEntVar := fmt.Sprintf("mvVal_%d", depth)
@@ -731,12 +746,12 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		} else {
 			p("%s\t\t\treturn out, fmt.Errorf(\"%%s: expected structured block for key %%q\", mKeyPath, mv.Key)\n", ind)
 		}
-		p("%s\t\tcase *%s.Section:\n", ind, mg.rtAlias)
+		p("%s\t\tcase *%sSection:\n", ind, mg.rtQual)
 		p("%s\t\t\tmKeyPath := %s + \".\" + mv.Name\n", ind, pathVar)
 		mkSecVar := fmt.Sprintf("mkSec_%d", depth)
 		mg.emitDecodeMapKey(b, mkSecVar, tm.KeyType, ownerField, "mv.Name", "mv.Span", "mKeyPath", depth+3)
 		p("%s\t\t\t_ = %s\n", ind, mkSecVar)
-		p("%s\t\t\tvar nilEnt *%s.Entry\n", ind, mg.rtAlias)
+		p("%s\t\t\tvar nilEnt *%sEntry\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = nilEnt\n", ind)
 		if unwrapPtr(tm.ElemType).Kind != m.KindScalar {
 			valSecVar := fmt.Sprintf("msVal_%d", depth)
@@ -748,15 +763,15 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%s\t\t}\n", ind)
 		p("%s\t}\n", ind)
 		p("%s} else if %s != nil && %s.Value != nil {\n", ind, entVar, entVar)
-		p("%s\tif mpExpr, ok := %s.Value.(%s.Map); ok {\n", ind, entVar, mg.rtAlias)
+		p("%s\tif mpExpr, ok := %s.Value.(%sMap); ok {\n", ind, entVar, mg.rtQual)
 		p("%s\t\tfor _, me := range mpExpr.Entries {\n", ind)
 		p("%s\t\t\tmKeyPath := %s + \".\" + me.Key\n", ind, pathVar)
 		mkInVar := fmt.Sprintf("mkInline_%d", depth)
 		mg.emitDecodeMapKey(b, mkInVar, tm.KeyType, ownerField, "me.Key", "me.KeySpan", "mKeyPath", depth+3)
 		p("%s\t\t\t_ = %s\n", ind, mkInVar)
-		p("%s\t\t\teItem := %s.Entry{Key: me.Key, Value: me.Value, Span: me.Span}\n", ind, mg.rtAlias)
+		p("%s\t\t\teItem := %sEntry{Key: me.Key, Value: me.Value, Span: me.Span}\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = eItem\n", ind)
-		p("%s\t\t\tvar emptySec *%s.Section\n", ind, mg.rtAlias)
+		p("%s\t\t\tvar emptySec *%sSection\n", ind, mg.rtQual)
 		p("%s\t\t\t_ = emptySec\n", ind)
 		if unwrapPtr(tm.ElemType).Kind == m.KindScalar {
 			valInlineVar := fmt.Sprintf("miVal_%d", depth)
@@ -777,12 +792,12 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 		p("%sif %s == nil || %s.Value == nil {\n", ind, entVar, entVar)
 		p("%s\treturn out, fmt.Errorf(\"%%s: expected scalar value for %s\", %s)\n", ind, goType, pathVar)
 		p("%s}\n", ind)
-		p("%sif _, isCall := %s.Value.(%s.Call); isCall {\n", ind, entVar, mg.rtAlias)
-		p("%s\tcv, cerr := %s.ResolveField[%s](ctx, r, %s.Value, %s, %t)\n", ind, mg.rtAlias, goType, entVar, pathVar, sensitive)
+		p("%sif _, isCall := %s.Value.(%sCall); isCall {\n", ind, entVar, mg.rtQual)
+		p("%s\tcv, cerr := %sResolveField[%s](ctx, r, %s.Value, %s, %t)\n", ind, mg.rtQual, goType, entVar, pathVar, sensitive)
 		p("%s\tif cerr != nil {\n%s\t\treturn out, cerr\n%s\t}\n", ind, ind, ind)
 		p("%s\t%s = cv\n", ind, destVar)
 		p("%s} else {\n", ind)
-		p("%s\trawLit, ok := %s.Value.(%s.Literal)\n", ind, entVar, mg.rtAlias)
+		p("%s\trawLit, ok := %s.Value.(%sLiteral)\n", ind, entVar, mg.rtQual)
 		p("%s\tif !ok {\n%s\t\treturn out, fmt.Errorf(\"%%s: expected scalar literal for %s, got %%T\", %s, %s.Value)\n%s\t}\n", ind, ind, goType, pathVar, entVar, ind)
 		if parserSpec := mg.model.EffectiveParser(ownerField, tm); parserSpec != nil {
 			fn := mg.qualifyFuncRef(parserSpec.ImportPath, parserSpec.FuncName, parserSpec.FuncRef)
@@ -790,9 +805,9 @@ func (mg *modelGenerator) emitDecodeType(b *bytes.Buffer, destVar string, tm *m.
 				p("%s\tparsed, perr := %s(rawLit.Value)\n", ind, fn)
 				p("%s\tif perr != nil {\n", ind)
 				if sensitive {
-					p("%s\t\treturn out, &%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s.Span, Err: fmt.Errorf(\"custom parser failed (redacted)\")}\n", ind, mg.rtAlias, mg.rtAlias, pathVar, entVar)
+					p("%s\t\treturn out, &%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s.Span, Err: fmt.Errorf(\"custom parser failed (redacted)\")}\n", ind, mg.rtQual, mg.rtQual, pathVar, entVar)
 				} else {
-					p("%s\t\treturn out, &%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s.Span, Err: perr}\n", ind, mg.rtAlias, mg.rtAlias, pathVar, entVar)
+					p("%s\t\treturn out, &%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s.Span, Err: perr}\n", ind, mg.rtQual, mg.rtQual, pathVar, entVar)
 				}
 				p("%s\t}\n", ind)
 				p("%s\t%s = parsed\n", ind, destVar)
@@ -815,8 +830,8 @@ func (mg *modelGenerator) emitDecodeMapKey(b *bytes.Buffer, keyVar string, keyMo
 		fn := mg.qualifyFuncRef(ownerField.KeyParser.ImportPath, ownerField.KeyParser.FuncName, ownerField.KeyParser.FuncRef)
 		if ownerField.KeyParser.ReturnsError {
 			p("%s%s, kerr := %s(%s)\n", ind, keyVar, fn, rawExpr)
-			p("%sif kerr != nil {\n%s\treturn out, &%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s, Err: kerr}\n%s}\n",
-				ind, ind, mg.rtAlias, mg.rtAlias, pathVar, spanExpr, ind)
+			p("%sif kerr != nil {\n%s\treturn out, &%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s, Err: kerr}\n%s}\n",
+				ind, ind, mg.rtQual, mg.rtQual, pathVar, spanExpr, ind)
 		} else {
 			p("%s%s := %s(%s)\n", ind, keyVar, fn, rawExpr)
 		}
@@ -826,8 +841,8 @@ func (mg *modelGenerator) emitDecodeMapKey(b *bytes.Buffer, keyVar string, keyMo
 		fn := mg.qualifyFuncRef(parserSpec.ImportPath, parserSpec.FuncName, parserSpec.FuncRef)
 		if parserSpec.ReturnsError {
 			p("%s%s, kerr := %s(%s)\n", ind, keyVar, fn, rawExpr)
-			p("%sif kerr != nil {\n%s\treturn out, &%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s, Err: kerr}\n%s}\n",
-				ind, ind, mg.rtAlias, mg.rtAlias, pathVar, spanExpr, ind)
+			p("%sif kerr != nil {\n%s\treturn out, &%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s, Err: kerr}\n%s}\n",
+				ind, ind, mg.rtQual, mg.rtQual, pathVar, spanExpr, ind)
 		} else {
 			p("%s%s := %s(%s)\n", ind, keyVar, fn, rawExpr)
 		}
@@ -850,15 +865,15 @@ func (mg *modelGenerator) emitBuiltinScalarParse(b *bytes.Buffer, destVar, goTyp
 
 	wrapErr := func(extra string) string {
 		if sensitive {
-			return fmt.Sprintf("&%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s, Err: fmt.Errorf(%q)}",
-				mg.rtAlias, mg.rtAlias, pathVar, spanExpr, errFmt)
+			return fmt.Sprintf("&%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s, Err: fmt.Errorf(%q)}",
+				mg.rtQual, mg.rtQual, pathVar, spanExpr, errFmt)
 		}
 		if extra != "" {
-			return fmt.Sprintf("&%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s, Err: fmt.Errorf(%q, %s)}",
-				mg.rtAlias, mg.rtAlias, pathVar, spanExpr, errFmt, extra)
+			return fmt.Sprintf("&%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s, Err: fmt.Errorf(%q, %s)}",
+				mg.rtQual, mg.rtQual, pathVar, spanExpr, errFmt, extra)
 		}
-		return fmt.Sprintf("&%s.ConfigError{Stage: %s.StageConvert, Path: %s, Source: %s, Err: err}",
-			mg.rtAlias, mg.rtAlias, pathVar, spanExpr)
+		return fmt.Sprintf("&%sConfigError{Stage: %sStageConvert, Path: %s, Source: %s, Err: err}",
+			mg.rtQual, mg.rtQual, pathVar, spanExpr)
 	}
 	_ = errSuffix
 
@@ -894,7 +909,7 @@ func (mg *modelGenerator) emitBuiltinScalarParse(b *bytes.Buffer, destVar, goTyp
 		p("%s\tif err := dec.DecodeConfig(%s); err != nil {\n%s\t\treturn out, %s\n%s\t}\n", ind, rawExpr, ind, wrapErr(""), ind)
 		p("%s} else if dec, ok := any(&%s).(interface{ UnmarshalText([]byte) error }); ok {\n", ind, destVar)
 		p("%s\tif err := dec.UnmarshalText([]byte(%s)); err != nil {\n%s\t\treturn out, %s\n%s\t}\n", ind, rawExpr, ind, wrapErr(""), ind)
-		p("%s} else if parsed, err := %s.ResolveField[%s](ctx, r, %s.Literal{Value: %s}, %s, %t); err == nil {\n", ind, mg.rtAlias, goType, mg.rtAlias, rawExpr, pathVar, sensitive)
+		p("%s} else if parsed, err := %sResolveField[%s](ctx, r, %sLiteral{Value: %s}, %s, %t); err == nil {\n", ind, mg.rtQual, goType, mg.rtQual, rawExpr, pathVar, sensitive)
 		p("%s\t%s = parsed\n", ind, destVar)
 		p("%s} else {\n%s\treturn out, %s\n%s}\n", ind, ind, wrapErr(""), ind)
 	}
@@ -905,11 +920,11 @@ func (mg *modelGenerator) emitInterfaceBinder(b *bytes.Buffer, tm *m.TypeModel) 
 	iid := mg.ifaceIDs[tm]
 	ifaceGoType := mg.resolveTypeExpr(tm.GoType, tm.ImportPath)
 
-	p("func bind_%s(ctx context.Context, sec *%s.Section, pathPrefix string, r *%s.Registry, lookup %s.LookupEnv) (%s, error) {\n",
-		iid, mg.rtAlias, mg.rtAlias, mg.rtAlias, ifaceGoType)
+	p("func bind_%s(ctx context.Context, sec *%sSection, pathPrefix string, r *%sRegistry, lookup %sLookupEnv) (%s, error) {\n",
+		iid, mg.rtQual, mg.rtQual, mg.rtQual, ifaceGoType)
 	p("\tif sec == nil {\n\t\treturn nil, nil\n\t}\n")
 	p("\tif sec.TypeQualifier == \"\" {\n")
-	p("\t\treturn nil, &%s.ConfigError{Stage: %s.StageBind, Path: pathPrefix, Source: sec.Span, Err: fmt.Errorf(\"interface %%s requires explicit Type: qualifier\", pathPrefix)}\n", mg.rtAlias, mg.rtAlias)
+	p("\t\treturn nil, &%sConfigError{Stage: %sStageBind, Path: pathPrefix, Source: sec.Span, Err: fmt.Errorf(\"interface %%s requires explicit Type: qualifier\", pathPrefix)}\n", mg.rtQual, mg.rtQual)
 	p("\t}\n")
 	p("\tswitch sec.TypeQualifier {\n")
 	for _, impl := range tm.Implementations {
@@ -924,7 +939,7 @@ func (mg *modelGenerator) emitInterfaceBinder(b *bytes.Buffer, tm *m.TypeModel) 
 		}
 	}
 	p("\tdefault:\n")
-	p("\t\treturn nil, &%s.ConfigError{Stage: %s.StageBind, Path: pathPrefix, Source: sec.Span, Err: fmt.Errorf(\"unknown implementation %%q for %%s\", sec.TypeQualifier, pathPrefix)}\n", mg.rtAlias, mg.rtAlias)
+	p("\t\treturn nil, &%sConfigError{Stage: %sStageBind, Path: pathPrefix, Source: sec.Span, Err: fmt.Errorf(\"unknown implementation %%q for %%s\", sec.TypeQualifier, pathPrefix)}\n", mg.rtQual, mg.rtQual)
 	p("\t}\n")
 	p("}\n\n")
 }
