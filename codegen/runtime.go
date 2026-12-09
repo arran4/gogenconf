@@ -74,6 +74,12 @@ func (p *Plan) Generate() (FileSet, error) {
 		}
 	}
 
+	if p.HasCapability(CapabilityCompose) {
+		if err := render("compose.go.gotmpl", p.FilePrefix+"compose_generated.go"); err != nil {
+			return nil, err
+		}
+	}
+
 	if p.HasCapability(CapabilityResolver) {
 		if err := render("resolve.go.gotmpl", p.FilePrefix+"resolve_generated.go"); err != nil {
 			return nil, err

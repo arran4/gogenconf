@@ -214,9 +214,16 @@ func TestRuntimeWriteToDir(t *testing.T) {
 func TestTemplatesMatchCanonicalSource(t *testing.T) {
 	// Verify that the templates in codegen match the canonical implementation
 	// by rendering them with package gogenconf and comparing AST declarations
-	// with the root document.go, expr.go, and format.go.
+	// with the root document.go, expr.go, format.go, predicate.go, and compose.go.
 	files, err := codegen.GenerateRuntime(codegen.RuntimeOptions{
 		Package: "gogenconf",
+		Capabilities: []codegen.Capability{
+			codegen.CapabilityDocument,
+			codegen.CapabilityExpr,
+			codegen.CapabilityParser,
+			codegen.CapabilityFormatter,
+			codegen.CapabilityCompose,
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -241,7 +248,7 @@ func TestTemplatesMatchCanonicalSource(t *testing.T) {
 	}
 
 	// Check canonical root files
-	rootFiles := []string{"../document.go", "../expr.go", "../format.go", "../predicate.go"}
+	rootFiles := []string{"../document.go", "../expr.go", "../format.go", "../predicate.go", "../compose.go"}
 	for _, rfPath := range rootFiles {
 		content, err := os.ReadFile(rfPath)
 		if err != nil {

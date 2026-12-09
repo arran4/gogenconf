@@ -15,6 +15,7 @@ const (
 	CapabilityExpr      Capability = "expr"
 	CapabilityParser    Capability = "parser"
 	CapabilityFormatter Capability = "formatter"
+	CapabilityCompose   Capability = "compose"
 	CapabilityResolver  Capability = "resolver"
 	CapabilityProvider  Capability = "provider"
 )
@@ -36,6 +37,7 @@ func FullRuntimeCapabilities() []Capability {
 		CapabilityExpr,
 		CapabilityParser,
 		CapabilityFormatter,
+		CapabilityCompose,
 		CapabilityResolver,
 		CapabilityProvider,
 	}
@@ -87,7 +89,7 @@ func PlanRuntime(opts RuntimeOptions) (*Plan, error) {
 	capMap := make(map[Capability]bool, len(caps))
 	for _, c := range caps {
 		switch c {
-		case CapabilityDocument, CapabilityExpr, CapabilityParser, CapabilityFormatter, CapabilityResolver, CapabilityProvider:
+		case CapabilityDocument, CapabilityExpr, CapabilityParser, CapabilityFormatter, CapabilityCompose, CapabilityResolver, CapabilityProvider:
 			capMap[c] = true
 		default:
 			return nil, fmt.Errorf("unsupported capability %q", c)
@@ -97,6 +99,10 @@ func PlanRuntime(opts RuntimeOptions) (*Plan, error) {
 	// Resolve dependencies:
 	if capMap[CapabilityProvider] {
 		capMap[CapabilityResolver] = true
+	}
+	if capMap[CapabilityCompose] {
+		capMap[CapabilityDocument] = true
+		capMap[CapabilityExpr] = true
 	}
 	if capMap[CapabilityResolver] {
 		capMap[CapabilityDocument] = true
