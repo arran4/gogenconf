@@ -105,10 +105,10 @@ func (mg *modelGenerator) registerImport(importPath string) string {
 }
 
 func (mg *modelGenerator) qualifyFuncRef(importPath, funcName, fallbackRef string) string {
-	if importPath == "" {
-		return funcName
-	}
-	if mg.model.Package != "" && importPath == mg.model.Package {
+	if importPath == "" || (mg.model.Package != "" && importPath == mg.model.Package) {
+		if mg.qual != "" {
+			return mg.qual + funcName
+		}
 		return funcName
 	}
 	alias := mg.registerImport(importPath)
@@ -289,7 +289,6 @@ func (mg *modelGenerator) render() ([]byte, error) {
 	p("\t\"errors\"\n")
 	p("\t\"fmt\"\n")
 	p("\t\"os\"\n")
-	p("\t\"reflect\"\n")
 	p("\t\"strconv\"\n")
 	p("\t\"strings\"\n")
 	p("\t\"time\"\n")
@@ -307,7 +306,7 @@ func (mg *modelGenerator) render() ([]byte, error) {
 		p("\t%s %q\n", mg.imports[impPath], impPath)
 	}
 	p(")\n\n")
-	p("var (\n\t_ = errors.New\n\t_ = os.LookupEnv\n\t_ = reflect.TypeOf\n\t_ = strconv.IntSize\n\t_ = strings.Join\n\t_ = time.Second\n)\n\n")
+	p("var (\n\t_ = errors.New\n\t_ = os.LookupEnv\n\t_ = strconv.IntSize\n\t_ = strings.Join\n\t_ = time.Second\n)\n\n")
 	p("var _ encoding.TextUnmarshaler\n\n")
 
 	if mg.opts.ConfigImport == "" {
