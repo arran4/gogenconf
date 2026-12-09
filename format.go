@@ -391,8 +391,10 @@ func ParseNamed(r io.Reader, sourceName string) (*Document, error) {
 			})
 			if err != nil {
 				// Preserve legacy repeated-section syntax `section worker worker-1`
+				// and schema-document `section field <key> <goType>` declarations.
 				if strings.Contains(tail, " ") || strings.Contains(tail, "\t") {
-					if strings.Contains(tail, "[") || strings.Contains(tail, ">") || strings.Contains(tail, "?") {
+					allowBrackets := strings.HasPrefix(tail, "field ")
+					if (!allowBrackets && strings.Contains(tail, "[")) || strings.Contains(tail, ">") || strings.Contains(tail, "?") {
 						return fail(keyCol, err.Error())
 					}
 					seg = PathSegment{Name: tail}
