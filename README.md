@@ -202,9 +202,24 @@ using explicit typed calls, with no reflection-based struct population. The
 optional `lookup` supplies legacy environment fallbacks described by the schema.
 Authored values take precedence over environment fallbacks, then schema defaults;
 transient defaults inserted by enrichment retain that distinction until persisted.
-Supported static mappings are deliberately narrow: `string`, `[]byte`, `[]string`
-(the application registers its list semantics), and runtime-only `bool` fields.
-Invalid/ambiguous mappings fail generation or compilation.
+Supported static mappings include scalar Go numerics (with width checks),
+`bool`, `string`, `[]byte`, `time.Duration`, optional pointers, ordered lists,
+and typed maps. Invalid/ambiguous mappings fail generation or compilation.
+
+Schema fields may also select an application-owned parser with descriptive
+metadata such as `parser "custom_rule_ast"`. Generation maps that name
+deterministically to a typed option (for example,
+`WithCustomRuleAst(CustomRuleAstFunc)`), or Go-first schema discovery binds
+explicitly registered custom parsers/formatters/initialisers with field-level
+overrides taking precedence over type-level registrations. Custom parsers receive
+bounded expression text (65536-byte limit) and source spans without plugin
+loading or runtime reflection. Application parsers are responsible for their own
+explicit inverse formatting contract.
+
+The generated binder's `Resolve(ctx, doc, registry, lookup)` remains compatible
+for schemas without parser-backed fields. Parser-backed values are supplied
+through `Load` options or explicit Go-first parser registrations so ordinary
+callers do not manipulate the unresolved AST.
 
 ```text
 config file → Document / Expr → Schema + migrations + enrichment
@@ -272,6 +287,12 @@ This delivers a full application lifecycle API with zero runtime dependency on `
 - **Schema Metadata**: `appconfig.SchemaVersion`, `appconfig.Field(section, key)`, `appconfig.IsSensitive`, `appconfig.IsRequired`, `appconfig.IsInputOnly`, and `appconfig.IsWritable`.
 
 See the complete runnable example at [examples/generated/appconfig](examples/generated/appconfig/main.go).
+
+#### Schema-specific EBNF grammar & recursive-descent parser (#18, #49)
+
+When discovering configuration schemas directly from Go structs (`gogenconf.DiscoverGoModel`), `codegen` can also emit:
+- `codegen.GenerateGrammar(model)`: Produces a deterministic, auditable EBNF grammar specialized to the discovered structs, aliases, maps, slices, interfaces (`Impl:field`), mutation operators, and predicate forms.
+- `codegen.GenerateSchemaParser(model, opts)`: Generates a reflection-free recursive-descent parser, ordered layer composer, policy checker (`PolicyEnvelope`), and `Load` / `LoadDetailed` / `LoadDocument` / `LoadBytes` / `LoadFile` API directly from `*Model`, using the shared runtime AST/lexer (`RuntimeImport` or `SamePackageRuntime`) with zero `github.com/arran4/gogenconf` runtime dependency.
 
 #### Rich Go type mappings and lifecycle hooks (#15)
 
