@@ -8,9 +8,22 @@ type Expr interface {
 	expr()
 }
 
+// QuoteStyle records how a Literal was delimited in source text so formatting
+// can preserve single-line or indentation-trimmed multiline raw strings.
+type QuoteStyle uint8
+
+const (
+	QuoteAuto QuoteStyle = iota
+	QuoteDouble
+	QuoteBacktick
+	QuoteBacktickMultiline
+)
+
 // Literal is the implicit declaration used by a bare configuration value.
 type Literal struct {
 	Value  string
+	Quote  QuoteStyle
+	Indent string
 	Span   Span
 	Origin Origin
 }

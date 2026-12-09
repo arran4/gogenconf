@@ -14,9 +14,22 @@ type Expr interface {
 	expr()
 }
 
+// QuoteStyle records how a Literal was delimited in source text so formatting
+// can preserve single-line or indentation-trimmed multiline raw strings.
+type QuoteStyle uint8
+
+const (
+	QuoteAuto QuoteStyle = iota
+	QuoteDouble
+	QuoteBacktick
+	QuoteBacktickMultiline
+)
+
 // Literal is the implicit declaration used by a bare configuration value.
 type Literal struct {
 	Value  string
+	Quote  QuoteStyle
+	Indent string
 	Span   Span
 	Origin Origin
 }
@@ -207,6 +220,9 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 	if p.input[p.pos] == '"' {
 		return p.quoted()
 	}
+	if p.input[p.pos] == '`' {
+		return p.rawQuoted()
+	}
 	start := p.pos
 	for p.pos < len(p.input) && isIdent(p.input[p.pos]) {
 		p.pos++
@@ -263,13 +279,28 @@ func (p *exprParser) parseExpr(argument bool) (Expr, error) {
 		if argument && (c == ',' || c == ')') {
 			break
 		}
-		if c == '(' || c == ')' || c == '"' {
+		if c == '(' || c == ')' || c == '"' || c == '`' {
 			return nil, fmt.Errorf("quote literal punctuation at byte %d", p.pos)
 		}
 		p.pos++
 	}
 	v := strings.TrimSpace(p.input[valueStart:p.pos])
 	return Literal{Value: v, Span: p.spanAt(valueStart), Origin: OriginAuthored}, nil
+}
+
+func (p *exprParser) rawQuoted() (Expr, error) {
+	start := p.pos
+	p.pos++
+	for p.pos < len(p.input) {
+		if p.input[p.pos] == '`' {
+			raw := p.input[start+1 : p.pos]
+			p.pos++
+			v := strings.ReplaceAll(raw, "\r", "")
+			return Literal{Value: v, Quote: QuoteBacktick, Span: p.spanAt(start), Origin: OriginAuthored}, nil
+		}
+		p.pos++
+	}
+	return nil, fmt.Errorf("unterminated raw string literal")
 }
 
 func (p *exprParser) quoted() (Expr, error) {
@@ -302,12 +333,12 @@ func isIdent(b byte) bool {
 func FormatExpr(e Expr) string {
 	switch e := e.(type) {
 	case Literal:
-		if bareLiteral(e.Value) {
-			return e.Value
-		}
-		return strconv.Quote(e.Value)
+		return formatLiteral(e)
 	case *Literal:
-		return FormatExpr(*e)
+		if e == nil {
+			return ""
+		}
+		return formatLiteral(*e)
 	case Call:
 		args := make([]string, len(e.Args))
 		for i, a := range e.Args {
@@ -315,18 +346,60 @@ func FormatExpr(e Expr) string {
 		}
 		return e.Name + "(" + strings.Join(args, ", ") + ")"
 	case *Call:
+		if e == nil {
+			return ""
+		}
 		return FormatExpr(*e)
 	default:
 		return ""
 	}
 }
 
+func formatLiteral(e Literal) string {
+	switch e.Quote {
+	case QuoteBacktickMultiline:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') && (strings.HasSuffix(e.Value, "\n") || e.Value == "") {
+			var b strings.Builder
+			b.WriteString("`\n")
+			if e.Value != "" {
+				body := strings.TrimSuffix(e.Value, "\n")
+				for _, line := range strings.Split(body, "\n") {
+					if line != "" {
+						b.WriteString(e.Indent)
+						b.WriteString(line)
+					}
+					b.WriteByte('\n')
+				}
+			}
+			b.WriteString(e.Indent)
+			b.WriteByte('`')
+			return b.String()
+		}
+	case QuoteBacktick:
+		if !strings.ContainsRune(e.Value, '`') && !strings.ContainsRune(e.Value, '\r') {
+			if strings.ContainsRune(e.Value, '\n') {
+				return "`\n" + e.Value + "`"
+			}
+			return "`" + e.Value + "`"
+		}
+	case QuoteDouble:
+		return strconv.Quote(e.Value)
+	}
+	if bareLiteral(e.Value) {
+		return e.Value
+	}
+	return strconv.Quote(e.Value)
+}
+
 func bareLiteral(v string) bool {
 	if v == "" {
 		return false
 	}
-	for _, r := range v {
-		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' {
+	for i, r := range v {
+		if unicode.IsSpace(r) || r == '(' || r == ')' || r == ',' || r == '"' || r == '\\' || r == '`' {
+			return false
+		}
+		if i == 0 && (r == '#' || r == '{' || r == '}' || r == '[') {
 			return false
 		}
 	}
