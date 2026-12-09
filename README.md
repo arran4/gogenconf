@@ -538,6 +538,7 @@ supports `--help`/`-h`; root help describes the architecture and documentation.
 | --- | --- | --- |
 | `gogenconf generate [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--pkg`, `--check`, `--clean`, `--runtime`, `--sample` | Generate strongly typed Go models, binders, and runtime artifacts from Go source or a schema. |
 | `gogenconf plan [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--pkg`, `--json`, `--runtime`, `--sample` | Inspect deterministic multi-file generation plan without modifying disk. |
+| `gogenconf doc [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--markdown`, `--man`, `--sample`, `--check`, `--app` | Generate Markdown reference docs, section 5 Unix man page, and canonical sample config (alias: `gogenconf schema doc`). |
 | `gogenconf schema list [FILE]` | `--go`, `--root-type`, `--schema`, `--json` | Inspect schema sections, fields, Go types, defaults, and policies (alias: `gogenconf list`). |
 | `gogenconf schema validate [FILE]` | `--go`, `--root-type`, `--schema` | Validate schema structure and Go mappings against generator constraints without emitting code. |
 | `gogenconf schema plan [FILE]` | `--go`, `--root-type`, `--schema`, `--out`, `--pkg`, `--json`, `--runtime`, `--sample` | Inspect generation plan (alias for `gogenconf plan`). |
@@ -558,6 +559,12 @@ gogenconf generate --schema schema.conf --out ./config
 
 # Verify generation is up to date in CI without writing files:
 gogenconf generate --check --go ./config --out ./configgen
+
+# Generate Markdown reference docs and section 5 man page:
+gogenconf doc --go ./config --out ./docs --markdown --man --sample
+
+# Verify documentation on disk is up to date:
+gogenconf doc --check --go ./config --out ./docs --markdown --man
 
 # Inspect schema fields, Go types, and defaults:
 gogenconf schema list --schema schema.conf
